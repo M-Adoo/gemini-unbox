@@ -77,22 +77,25 @@ jobs:
         with:
           key: publish-${{ hashFiles('src/**/*.rs') }}
           cache-workspace-crates: "true"
-      - name: Check if version is already published on crates.io
+      - name: Check crates.io bootstrap and version status
         id: check_crate
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
-          if cargo info "gemini-unbox@${VERSION}" --registry crates-io >/dev/null 2>&1; then
-            echo "already_published=true" >> "$GITHUB_OUTPUT"
-            echo "gemini-unbox v${VERSION} is already on crates.io (initial bootstrap) — skipping duplicate upload."
+          if ! cargo info "gemini-unbox" --registry crates-io >/dev/null 2>&1; then
+            echo "skip_publish=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::gemini-unbox is not yet bootstrapped on crates.io. Run 'cargo login && cargo publish --locked' once locally, then enable Trusted Publishing on crates.io for automated future releases."
+          elif cargo info "gemini-unbox@${VERSION}" --registry crates-io >/dev/null 2>&1; then
+            echo "skip_publish=true" >> "$GITHUB_OUTPUT"
+            echo "gemini-unbox v${VERSION} is already on crates.io — skipping duplicate upload."
           else
-            echo "already_published=false" >> "$GITHUB_OUTPUT"
+            echo "skip_publish=false" >> "$GITHUB_OUTPUT"
           fi
       - name: Authenticate with crates.io via OIDC
-        if: steps.check_crate.outputs.already_published != 'true'
+        if: steps.check_crate.outputs.skip_publish != 'true'
         id: auth
         uses: rust-lang/crates-io-auth-action@v1
       - name: Publish crate to crates.io
-        if: steps.check_crate.outputs.already_published != 'true'
+        if: steps.check_crate.outputs.skip_publish != 'true'
         run: cargo publish --locked
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}

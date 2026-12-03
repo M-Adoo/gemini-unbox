@@ -24,6 +24,7 @@ impl UserChoice {
         }
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn from_str(s: &str) -> Self {
         match s {
             "always" => UserChoice::AlwaysAllow,
@@ -43,6 +44,7 @@ pub struct ApprovalRequest {
 }
 
 impl ApprovalRequest {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn to_json(&self) -> JsonValue {
         let mut fields = vec![
             (
@@ -112,6 +114,7 @@ impl ApprovalOutcome {
         ])
     }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn from_json(val: &JsonValue) -> Option<Self> {
         let choice = UserChoice::from_str(val.get("choice")?.as_str()?);
         let scope_index = val
@@ -127,6 +130,7 @@ impl ApprovalOutcome {
 }
 
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub struct SavedUiPosition {
     pub window_x: i64,
     pub window_y: i64,
@@ -369,6 +373,7 @@ mod macos_ui {
         rel_dy: f64,
         has_anchor: bool,
         was_mouse_down: bool,
+        idle_ticks_since_up: u8,
         ever_saw_gemini: bool,
         hidden_by_tracker: bool,
     }
@@ -403,12 +408,14 @@ mod macos_ui {
 
     static DECISION: AtomicI32 = AtomicI32::new(0);
     static ACTIVE_PANEL_PTR: AtomicUsize = AtomicUsize::new(0);
+    static PRESSED_PILL_PTR: AtomicUsize = AtomicUsize::new(0);
     static TRACKER_STATE: Mutex<FollowTracker> = Mutex::new(FollowTracker {
         locked_win_num: 0,
         rel_dx: -278.0,
         rel_dy: 118.0,
         has_anchor: false,
         was_mouse_down: false,
+        idle_ticks_since_up: 0,
         ever_saw_gemini: false,
         hidden_by_tracker: false,
     });
@@ -887,7 +894,7 @@ mod macos_ui {
             let layer = send_id(pill, sel("layer"));
             if !layer.is_null() {
                 let f: unsafe extern "C" fn(Id, Sel, f32) = transmute(objc_msgSend as *const ());
-                f(layer, sel("setOpacity:"), if pressed { 0.74 } else { 1.0 });
+                f(layer, sel("setOpacity:"), if pressed { 0.72 } else { 1.0 });
             }
         }
     }
@@ -904,58 +911,51 @@ mod macos_ui {
             let win_pt = loc_fn(ev, sel("locationInWindow"));
             let local = conv_fn(pill, sel("convertPoint:fromView:"), win_pt, null_mut());
             let bounds = send_rect(pill, sel("bounds"));
-            local.x >= 0.0
-                && local.x <= bounds.size.width
-                && local.y >= 0.0
-                && local.y <= bounds.size.height
+            local.x >= -2.0
+                && local.x <= bounds.size.width + 2.0
+                && local.y >= -2.0
+                && local.y <= bounds.size.height + 2.0
         }
     }
 
-    /// Standard macOS button tracking: highlight on mouse-down, track drag in/out,
-    /// and trigger + close ONLY when the mouse button is released (`LeftMouseUp`) inside the button.
-    unsafe fn track_pill_until_mouse_up(pill: Id, decision_code: i32) {
+    /// Passive AppKit responder methods for NonActivatingPanel pills:
+    /// `mouseDown:` ONLY records pressed state & dims opacity (NEVER closes the window);
+    /// `mouseDragged:` updates pressed highlight if dragged out/in;
+    /// `mouseUp:` triggers confirmation ONLY when the mouse button is physically released inside.
+    unsafe extern "C" fn pill_mouse_down(this: Id, _cmd: Sel, _ev: Id) {
+        PRESSED_PILL_PTR.store(this as usize, Ordering::SeqCst);
+        unsafe { set_pill_pressed_visual(this, true) };
+    }
+
+    unsafe extern "C" fn pill_mouse_dragged(this: Id, _cmd: Sel, ev: Id) {
+        if PRESSED_PILL_PTR.load(Ordering::SeqCst) == this as usize {
+            unsafe {
+                let inside = is_event_inside_pill(this, ev);
+                set_pill_pressed_visual(this, inside);
+            }
+        }
+    }
+
+    unsafe fn handle_pill_mouse_up(this: Id, ev: Id, decision_code: i32) {
+        let prev = PRESSED_PILL_PTR.swap(0, Ordering::SeqCst);
         unsafe {
-            let win = send_id(pill, sel("window"));
-            if win.is_null() {
+            set_pill_pressed_visual(this, false);
+            if prev == this as usize && is_event_inside_pill(this, ev) {
                 stop_app_with_decision(decision_code);
-                return;
-            }
-            set_pill_pressed_visual(pill, true);
-            // NSEventMaskLeftMouseUp (1 << 2) | NSEventMaskLeftMouseDragged (1 << 6) = 68
-            let mask: usize = (1 << 2) | (1 << 6);
-            loop {
-                let ev = send_id_usize(win, sel("nextEventMatchingMask:"), mask);
-                if ev.is_null() {
-                    set_pill_pressed_visual(pill, false);
-                    break;
-                }
-                let inside = is_event_inside_pill(pill, ev);
-                let ev_type = send_usize(ev, sel("type"));
-                if ev_type == 6 {
-                    // NSEventTypeLeftMouseDragged: dim while inside, un-dim if dragged out
-                    set_pill_pressed_visual(pill, inside);
-                } else if ev_type == 2 {
-                    // NSEventTypeLeftMouseUp: reset visual, fire ONLY if released inside!
-                    set_pill_pressed_visual(pill, false);
-                    if inside {
-                        stop_app_with_decision(decision_code);
-                    }
-                    break;
-                }
             }
         }
     }
 
-    unsafe extern "C" fn on_pill_mouse_down_always(this: Id, _cmd: Sel, _ev: Id) {
-        unsafe { track_pill_until_mouse_up(this, 1) };
+    unsafe extern "C" fn on_pill_mouse_up_always(this: Id, _cmd: Sel, ev: Id) {
+        unsafe { handle_pill_mouse_up(this, ev, 1) };
     }
 
-    unsafe extern "C" fn on_pill_mouse_down_once(this: Id, _cmd: Sel, _ev: Id) {
-        unsafe { track_pill_until_mouse_up(this, 2) };
+    unsafe extern "C" fn on_pill_mouse_up_once(this: Id, _cmd: Sel, ev: Id) {
+        unsafe { handle_pill_mouse_up(this, ev, 2) };
     }
 
-    unsafe extern "C" fn on_pill_mouse_down_cancel(this: Id, _cmd: Sel, _ev: Id) {
-        unsafe { track_pill_until_mouse_up(this, 0) };
+    unsafe extern "C" fn on_pill_mouse_up_cancel(this: Id, _cmd: Sel, ev: Id) {
+        unsafe { handle_pill_mouse_up(this, ev, 0) };
     }
 
     unsafe extern "C" fn on_allow_once(_this: Id, _cmd: Sel, _sender: Id) {
@@ -980,7 +980,15 @@ mod macos_ui {
             if let Ok(mut tr) = TRACKER_STATE.lock() {
                 if mouse_down {
                     tr.was_mouse_down = true;
+                    tr.idle_ticks_since_up = 0;
                 } else {
+                    tr.idle_ticks_since_up = tr.idle_ticks_since_up.saturating_add(1);
+                    if tr.idle_ticks_since_up >= 4 {
+                        let stale_pill = PRESSED_PILL_PTR.swap(0, Ordering::SeqCst) as Id;
+                        if !stale_pill.is_null() {
+                            set_pill_pressed_visual(stale_pill, false);
+                        }
+                    }
                     let (mut cur_gemini, mut above_rects) =
                         scan_onscreen_windows(tr.locked_win_num);
                     if cur_gemini.is_none() && tr.locked_win_num > 0 {
@@ -1098,7 +1106,7 @@ mod macos_ui {
         }
     }
 
-    unsafe fn register_pill_class(name: &str, click_fn: *const c_void) -> usize {
+    unsafe fn register_pill_class(name: &str, mouse_up_fn: *const c_void) -> usize {
         unsafe {
             let cname = CString::new(name).unwrap();
             let new_cls = objc_allocateClassPair(cls("NSView"), cname.as_ptr(), 0);
@@ -1111,7 +1119,19 @@ mod macos_ui {
             let sig_hit = CString::new("@@:{CGPoint=dd}").unwrap();
             let sig_void = CString::new("v@:").unwrap();
 
-            let _ = class_addMethod(new_cls, sel("mouseDown:"), click_fn, sig_mouse.as_ptr());
+            let _ = class_addMethod(
+                new_cls,
+                sel("mouseDown:"),
+                pill_mouse_down as *const c_void,
+                sig_mouse.as_ptr(),
+            );
+            let _ = class_addMethod(
+                new_cls,
+                sel("mouseDragged:"),
+                pill_mouse_dragged as *const c_void,
+                sig_mouse.as_ptr(),
+            );
+            let _ = class_addMethod(new_cls, sel("mouseUp:"), mouse_up_fn, sig_mouse.as_ptr());
             let _ = class_addMethod(
                 new_cls,
                 sel("acceptsFirstMouse:"),
@@ -1173,13 +1193,13 @@ mod macos_ui {
 
             let a_ptr = register_pill_class(
                 "GeminiPillAlwaysV3",
-                on_pill_mouse_down_always as *const c_void,
+                on_pill_mouse_up_always as *const c_void,
             );
             let o_ptr =
-                register_pill_class("GeminiPillOnceV3", on_pill_mouse_down_once as *const c_void);
+                register_pill_class("GeminiPillOnceV3", on_pill_mouse_up_once as *const c_void);
             let c_ptr = register_pill_class(
                 "GeminiPillCancelV3",
-                on_pill_mouse_down_cancel as *const c_void,
+                on_pill_mouse_up_cancel as *const c_void,
             );
             (t_ptr, a_ptr, o_ptr, c_ptr)
         });
@@ -1451,6 +1471,7 @@ mod macos_ui {
     pub fn show_macos_panel(req: &ApprovalRequest) -> Result<ApprovalOutcome, String> {
         DECISION.store(0, Ordering::SeqCst);
         ACTIVE_PANEL_PTR.store(0, Ordering::SeqCst);
+        PRESSED_PILL_PTR.store(0, Ordering::SeqCst);
 
         unsafe {
             let pool = send_id(send_id(cls("NSAutoreleasePool"), sel("alloc")), sel("init"));
@@ -2325,7 +2346,9 @@ mod win32_ui {
             };
 
             let short_cwd = shorten_home_path(&req.cwd);
-            let title = if !req.cwd_authorized {
+            let title = if let Some(ext) = &req.external_path_arg {
+                wide(&format!("EXT ({}) · {}", ext, short_cwd))
+            } else if !req.cwd_authorized {
                 wide(&format!("NEW · {}", short_cwd))
             } else {
                 wide(&short_cwd)

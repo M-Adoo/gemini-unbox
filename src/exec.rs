@@ -69,9 +69,11 @@ pub fn run_command_direct(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    #[cfg(target_os = "macos")]
     let mut has_ssh_sock = env::var_os("SSH_AUTH_SOCK").is_some_and(|v| !v.is_empty());
     if let Ok(bridge) = EnvBridge::load(&default_env_bridge_path()) {
         for (k, v) in bridge.env_for_program(&argv[0]) {
+            #[cfg(target_os = "macos")]
             if k == "SSH_AUTH_SOCK" && !v.is_empty() {
                 has_ssh_sock = true;
             }
@@ -249,17 +251,14 @@ fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = path.metadata() else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+        meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
     }
     #[cfg(not(unix))]
     {
-        true
+        meta.is_file()
     }
 }
 

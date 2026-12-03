@@ -225,15 +225,24 @@ pub fn validate_safe_workspace_dir(canon: &Path) -> Result<(), String> {
 
     #[cfg(windows)]
     {
-        for env_key in ["APPDATA", "LOCALAPPDATA", "SystemRoot"] {
-            if let Some(val) = env::var_os(env_key).filter(|s| !s.is_empty()) {
-                let p = PathBuf::from(val);
-                let p_canon = fs::canonicalize(&p).map(clean_canonical_path).unwrap_or(p);
-                if path_starts_with_root(canon, &p_canon) {
-                    return Err(format!(
-                        "protected Windows directory '{}' cannot be used as a workspace",
-                        canon.display()
-                    ));
+        let temp_raw = env::temp_dir();
+        let temp_canon = fs::canonicalize(&temp_raw)
+            .map(clean_canonical_path)
+            .unwrap_or(temp_raw);
+        let is_temp_subdir =
+            path_starts_with_root(canon, &temp_canon) && !paths_match(canon, &temp_canon);
+
+        if !is_temp_subdir {
+            for env_key in ["APPDATA", "LOCALAPPDATA", "SystemRoot"] {
+                if let Some(val) = env::var_os(env_key).filter(|s| !s.is_empty()) {
+                    let p = PathBuf::from(val);
+                    let p_canon = fs::canonicalize(&p).map(clean_canonical_path).unwrap_or(p);
+                    if path_starts_with_root(canon, &p_canon) {
+                        return Err(format!(
+                            "protected Windows directory '{}' cannot be used as a workspace",
+                            canon.display()
+                        ));
+                    }
                 }
             }
         }

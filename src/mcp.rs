@@ -580,7 +580,7 @@ mod tests {
         let (p_err, is_err) = call_tool_json(
             &policy,
             "host_run",
-            &format!(r#"{{"argv":["pwd"],"cwd":{}}}"#, home_json),
+            &format!(r#"{{"argv":["rustc","--version"],"cwd":{}}}"#, home_json),
         );
         assert!(is_err);
         assert_eq!(
@@ -590,13 +590,17 @@ mod tests {
 
         // Once authorized in allowlist.json, host_run executes immediately with 0 popups!
         policy
-            .apply_scope_rule(&repo, true, &ScopeRule::Exact(vec!["pwd".to_string()]))
+            .apply_scope_rule(
+                &repo,
+                true,
+                &ScopeRule::Exact(vec!["rustc".to_string(), "--version".to_string()]),
+            )
             .unwrap();
         let repo_json = JsonValue::str(repo.display().to_string()).to_json_string();
         let (p_ok, is_err2) = call_tool_json(
             &policy,
             "host_run",
-            &format!(r#"{{"argv":["pwd"],"cwd":{}}}"#, repo_json),
+            &format!(r#"{{"argv":["rustc","--version"],"cwd":{}}}"#, repo_json),
         );
         assert!(!is_err2);
         assert_eq!(p_ok.get("status").and_then(|v| v.as_str()), Some("OK"));
