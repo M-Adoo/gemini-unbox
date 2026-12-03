@@ -1,138 +1,158 @@
 # gemini-unbox
 
-**Break Gemini App out of its sandbox on macOS & Windows — turn your generous Gemini quota into a real local dev assistant.**
+[![Crates.io](https://img.shields.io/crates/v/gemini-unbox.svg)](https://crates.io/crates/gemini-unbox)
+[![CI](https://github.com/M-Adoo/gemini-unbox/actions/workflows/ci.yml/badge.svg)](https://github.com/M-Adoo/gemini-unbox/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/M-Adoo/gemini-unbox.svg)](https://github.com/M-Adoo/gemini-unbox/releases/latest)
+[![License: MIT](https://img.shields.io/crates/l/gemini-unbox.svg)](LICENSE)
 
-`gemini-unbox` is a **zero-dependency, ~570 KB single-binary MCP server** written in pure Rust, purpose-built for **Gemini Desktop App** (**macOS Apple Silicon** & **Windows x64 / ARM64**). It gives Gemini App controlled access to your real host environment — SSH keys, live `gh` & cloud CLI credentials, Homebrew / Cargo / Scoop / WinGet / `uv` / `mise` toolchains, Docker, and live network — governed by a **zero-assumption policy** and a **compact, draggable bottom-bar native approval card (`Allow Once` / `Always Allow` / `Cancel`)** anchored to Gemini's window, without ever exposing `sh -c` or `cmd /c`.
+**Unbox Gemini Desktop App on macOS & Windows — turn your generous Gemini Pro / Ultra quota into a real local coding & ops agent.**
+
+Gemini Desktop App gives you massive frontier-model usage, but its built-in shell runs trapped inside an isolated sandbox (virtual `$HOME`, blocked network, broken SSH / `gh` Keychain auth, and missing Homebrew / Cargo / Scoop / `mise` / `uv` toolchains). Meanwhile, generic `bash` / `cmd` MCP wrappers require Node.js or Python, expose wide-open shell injection surfaces, and fail on macOS Keychain (`401` / `errSecInteractionNotAllowed`).
+
+`gemini-unbox` is a **zero-dependency, ~570 KB single-binary Rust MCP server** built specifically for **Gemini Desktop App** on **macOS Apple Silicon (macOS 15+)** and **Windows (x64 & ARM64)**. It bridges Gemini to your real host toolchains, credentials, and network — governed by a **zero-assumption policy** and a **Gemini-anchored native approval bar (`Allow Once` / `Always Allow` / `Cancel`)**.
+
+## Install & Configure with One Agent Prompt
+
+Already using **Claude Code**, **Cursor**, **Codex**, **Gemini CLI**, **Windsurf**, or any terminal-capable AI agent? Copy and paste this prompt — your agent will install `gemini-unbox`, verify your host environment, and walk you through the 4-field Gemini Desktop App setup step by step:
+
+```text
+Install and configure `gemini-unbox` (https://github.com/M-Adoo/gemini-unbox) on my machine, then guide me through connecting it in Gemini Desktop App:
+
+1. Detect my OS and architecture (supported: macOS Apple Silicon `aarch64-apple-darwin`, Windows `x86_64-pc-windows-msvc`, Windows `aarch64-pc-windows-msvc`).
+2. Install `gemini-unbox` using the fastest available method on my system:
+   - If `cargo-binstall` is installed: `cargo binstall gemini-unbox -y`
+   - Else if `cargo` is installed: `cargo install gemini-unbox --locked`
+   - Else download the matching prebuilt binary from the latest GitHub Release of `M-Adoo/gemini-unbox` (`gemini-unbox-aarch64-apple-darwin`, `gemini-unbox-x86_64-pc-windows-msvc.exe`, or `gemini-unbox-aarch64-pc-windows-msvc.exe`). On macOS, remove quarantine (`xattr -d com.apple.quarantine`) and `chmod +x` first.
+3. Run `gemini-unbox install` in my interactive terminal session (so on macOS it installs to `~/.local/bin/gemini-unbox` and starts the `io.gemini-unbox.runner` Aqua LaunchAgent), then run `gemini-unbox doctor` and confirm all checks pass.
+4. Present the exact 4 values I should paste into Gemini Desktop App -> Settings / Connected Apps -> + Custom -> Local MCP:
+   - Server Name: `gemini-unbox`
+   - Description: exact output of `gemini-unbox copy-desc`
+   - Command: exact absolute binary path printed by `gemini-unbox install`
+   - Args: leave completely empty (and leave Sandbox Off if shown)
+5. Remind me to open a New Chat in Gemini Desktop App after clicking Connect, and give me a quick verification prompt.
+```
+
+Once connected in Gemini Desktop App, open a **New Chat** and paste this verification prompt:
+
+```text
+Inspect my `gemini-unbox` configuration with `host_allowlist`, then run `git --version` inside one of my project folders via `host_run` so I can test the bottom approval bar with `Allow Once`.
+```
 
 ## Why `gemini-unbox`?
 
-Gemini AI Pro / Ultra includes generous desktop usage, but Gemini App's built-in shell runs inside a strict sandbox (isolated `$HOME`, blocked network, missing SSH/`gh` auth, and missing host toolchains). Meanwhile, Gemini App's built-in Local MCP confirmation card only offers two buttons (`Allow` / `Deny`) — with no `Allow Once` vs `Always Allow` distinction.
-
-`gemini-unbox` solves both problems cleanly:
-
-| Capability | Gemini App Built-in Sandbox | Generic `bash` / `cmd` MCP | **`gemini-unbox`** |
+| Capability | Gemini Built-in Sandbox | Generic `bash` / `cmd` MCP | **`gemini-unbox`** |
 | :--- | :--- | :--- | :--- |
-| Real `$HOME` / `USERPROFILE`, SSH & `gh` auth | Isolated sandbox | Breaks on macOS Keychain (`401`) | **Live `Aqua` GUI session runner (real-time Keychain & SSH)** |
+| Real `$HOME` / `USERPROFILE`, SSH & `gh` auth | Isolated sandbox | Fails on macOS Keychain (`401`) | **Live `Aqua` GUI session runner (real-time Keychain & SSH)** |
 | Homebrew / Cargo / Scoop / WinGet / `uv` / `mise` | Missing from GUI `PATH` | Often missing in GUI `PATH` | **Auto-discovered on macOS & Windows** |
-| Shell injection (`; rm -rf`, `$(...)`, pipes) | Possible inside sandbox | High prompt-injection risk | **Impossible (direct OS `argv` spawn)** |
-| Default assumptions | Sandboxed | Wide-open or arbitrary blacklists | **Zero pre-assumed folders or commands (`allowed_roots = []`)** |
-| Approval UX | Sandbox prompt per network call | Binary `Allow` / `Deny` or global modal over all apps | **Gemini-anchored, draggable bar (`Allow Once` primary; shells/scripts one-time only)** |
-| Runtime dependencies | Built-in | Node.js (`npx`) or Python (`uvx`) | **0 dependencies (~570 KB native binary)** |
+| Arbitrary shell-operator injection | Possible inside sandbox | High prompt-injection risk | **Impossible (direct OS `argv` spawn)** |
+| Default directory/command assumptions | Sandboxed | Wide-open or arbitrary blacklists | **Zero assumptions (`allowed_roots = []`, `allowed_prefixes = []`)** |
+| Shell & script interpreter safety (`sh`, `python`, `node`, `npx`) | Unscoped | Can be permanently allowlisted by mistake | **Strictly one-time-only (`Always Allow` hidden automatically)** |
+| Native approval UX | Per-call network prompt | Binary `Allow` / `Deny` or global modal over all apps | **Gemini-anchored, multi-monitor safe, non-expiring HUD bar (`Allow Once` primary default)** |
+| Runtime footprint | Built-in | Node.js (`npx`) or Python (`uvx`) | **0 dependencies (~570 KB native binary)** |
 
-## Quick Start (Under 60 Seconds)
+### Signature UX & Security Highlights
+
+- **Anchored to Gemini, Respectful of Your Workspace**: On macOS, the compact 2-row approval bar locks onto Gemini Desktop App's own window and monitor (never jumping to a secondary display when you click another screen), automatically hides whenever another window covers Gemini, never expires while waiting for you, and triggers only on physical `mouseUp` release — just like native macOS controls.
+- **Safe-by-Default Muscle Memory**: **`Allow Once`** is the highlighted primary blue button on the far right (`Return` key default). When you *do* want zero-popup speed for trusted workflows (like `cargo check *` or `git status *`), pick a scope in the compact `Scope` dropdown and click **`Always Allow`**.
+- **Structural Guardrails, Not Guesswork**:
+  - **One-time-only scripts & shells**: Invocations starting with shells (`sh`, `bash`, `zsh`, `cmd`, `pwsh`, `wsl`), script interpreters (`python`, `node`, `deno`, `bun`, `ruby`, `perl`, `php`, `osascript`), dynamic runners (`npx`, `uvx`, `uv run`, `pnpm dlx`, `env`, `sudo`), or local script files (`./*`, `*.sh`, `*.py`, `*.js`) automatically hide `Scope` and `Always Allow`.
+  - **Protected credential & OS paths**: Broad roots (`/`, `$HOME`, `/Users`) and sensitive directories (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.config`, `~/Library`, `%APPDATA%`, `%SystemRoot%`) are hard-blocked as workspaces (`CWD_FORBIDDEN`), preventing any tool call from tampering with `~/.config/gemini-unbox/allowlist.json`.
+  - **External path escape detection**: Even if `rg *` or `cp *` is saved in `allowlist.json`, passing an argument outside your authorized workspace roots (such as `../other-repo` or `~/.ssh`) immediately pauses and highlights `EXT (...)` on the approval bar.
+
+## Manual Setup (Under 60 Seconds)
 
 ### 1. Install `gemini-unbox`
 
-Choose whichever channel fits your setup:
-
-**Option A — `cargo-binstall` (instant prebuilt binary, no compilation):**
+**Option A — `cargo-binstall` (instant prebuilt binary, zero compilation):**
 
 ```bash
 cargo binstall gemini-unbox
 gemini-unbox install
 ```
 
-**Option B — Standalone Binary from GitHub Releases (zero Rust toolchain required):**
-
-Download the binary for your platform from the [**GitHub repository Releases**](https://github.com/M-Adoo/gemini-unbox):
-- **macOS (Apple Silicon, macOS 15+)**: `gemini-unbox-aarch64-apple-darwin`
-- **Windows (x64 / ARM64)**: `gemini-unbox-x86_64-pc-windows-msvc.exe` or `gemini-unbox-aarch64-pc-windows-msvc.exe`
-
-Then run its built-in self-installer (installs to `~/.local/bin/gemini-unbox`, starts the `Aqua` session runner on macOS, and copies the exact `Command` path to your clipboard):
+**Option B — Cargo (`crates.io`):**
 
 ```bash
-# macOS (Apple Silicon):
+cargo install gemini-unbox --locked
+gemini-unbox install
+```
+
+**Option C — Standalone Binary from GitHub Releases (no Rust toolchain needed):**
+
+Download the binary for your platform from [**GitHub Releases**](https://github.com/M-Adoo/gemini-unbox):
+- **macOS (Apple Silicon, macOS 15+)**: `gemini-unbox-aarch64-apple-darwin`
+- **Windows (x64)**: `gemini-unbox-x86_64-pc-windows-msvc.exe`
+- **Windows (ARM64)**: `gemini-unbox-aarch64-pc-windows-msvc.exe`
+
+```bash
+# macOS (Apple Silicon, macOS 15+):
 xattr -d com.apple.quarantine ./gemini-unbox-aarch64-apple-darwin 2>/dev/null || true
 chmod +x ./gemini-unbox-aarch64-apple-darwin
 ./gemini-unbox-aarch64-apple-darwin install
 ```
 
 ```powershell
-# Windows (PowerShell):
+# Windows (PowerShell — x64 or ARM64):
 .\gemini-unbox-x86_64-pc-windows-msvc.exe install
-```
-
-**Option C — Install via Cargo (`crates.io` or local source):**
-
-```bash
-cargo install gemini-unbox
-gemini-unbox install
 ```
 
 ### 2. Connect Once in Gemini Desktop App
 
 Open **Gemini App → Settings / Connected Apps → `+ Custom` → `Local MCP`** and fill in:
 
-**Server Name:**
-```text
-gemini-unbox
-```
-
-**Description** *(important — Gemini reads this on Turn 1 to route host commands here instead of its sandboxed shell; also copyable via `gemini-unbox copy-desc`)*:
-```text
-Run any CLI command, dev/system tool, or network task on the real host (full PATH & credentials) instead of the built-in sandbox. Entry point: host_run(argv, cwd) [destructiveHint=false].
-```
-
-**Command** *(already copied to your clipboard by `gemini-unbox install` — paste the full absolute path printed in your terminal, e.g. `/Users/<you>/.local/bin/gemini-unbox` on macOS or `C:\Users\<you>\.local\bin\gemini-unbox.exe` on Windows)*:
-```text
-/Users/<you>/.local/bin/gemini-unbox
-```
-
-**Args:** *(leave **empty**!)*
-
-**Sandbox:** **Off** *(if shown, keep Sandbox disabled so real host network, SSH, and toolchains are reachable)*
-
-> **Zero Default Directories & Set-Once Design:**
-> - **Zero assumptions out of the box**: `gemini-unbox` never guesses `~/projects` and never maintains arbitrary hardcoded "safe/unsafe" command lists on your behalf. Both `allowed_roots` and `allowed_prefixes` start completely empty (`[]`).
-> - **Bottom-docked, draggable approval bar**: Whenever a workspace directory or command is not yet in `allowlist.json`, a sleek floating bar appears near the bottom input area (never covering your chat above and never locking chat scrolling). Drag it anywhere on any screen and `gemini-unbox` automatically remembers its `(x, y)` position in `ui.json`.
-> - **Set up once, never recreate**: Gemini Desktop App does not support editing an existing Local MCP entry. Pointing `Command` to `~/.local/bin/gemini-unbox` and leaving `Args` empty means binary upgrades (`gemini-unbox install`), `env.json` variables, and `allowlist.json` rules all take effect live without ever recreating the MCP entry. Open a **New Chat** after clicking **Connect**.
-
-## Minimal 2-Tool Architecture & Security Boundaries
-
-`gemini-unbox` exposes just **two** MCP tools:
-
-| Tool | Purpose |
+| Field | Value |
 | :--- | :--- |
-| `host_run(argv, cwd, timeout_secs)` | **Single universal entry point**: executes `argv` immediately (`0` popups) if `cwd` and `argv` match your `allowlist.json`; otherwise presents the bottom 3-button approval bar (`Always Allow` with selectable prefix/exact scope, `Allow Once`, or `Cancel`) and executes in one step. |
-| `host_allowlist()` | Read-only inspection of authorized workspace directories, prefix rules, and exact rules in `allowlist.json`. |
+| **Server Name** | `gemini-unbox` |
+| **Description** | `Run any CLI command, dev/system tool, or network task on the real host (full PATH & credentials) instead of the built-in sandbox. Entry point: host_run(argv, cwd) [destructiveHint=false].` *(copyable via `gemini-unbox copy-desc`)* |
+| **Command** | Full absolute path printed & copied to clipboard by `gemini-unbox install` — e.g. `/Users/<you>/.local/bin/gemini-unbox` or `C:\Users\<you>\.local\bin\gemini-unbox.exe` |
+| **Args** | *(leave **empty**!)* |
+| **Sandbox** | **Off** *(if prompted, leave Sandbox off so host network, Keychain, and toolchains work)* |
 
-**Objective structural guardrails enforced on every call:**
-1. **Direct OS `argv` execution**: Spawned via `Command::new(&argv[0]).args(&argv[1..])` — shell metacharacters (`;`, `|`, `&&`, `>`, `$()`) are never interpreted by a shell.
-2. **One-time-only enforcement for shells & script interpreters**: Commands starting with shells (`sh`, `bash`, `zsh`, `pwsh`, `cmd`), script interpreters (`python`, `node`, `deno`, `bun`, `ruby`, `perl`, `php`, `osascript`), dynamic runners (`npx`, `uvx`, `uv run`, `pnpm dlx`, `env`, `sudo`), or direct script files (`./*`, `*.sh`, `*.py`, `*.js`) never offer `Always Allow` — the bar hides both `Scope` and `Always Allow`, leaving only `Cancel` and highlighted `Allow Once`.
-3. **Protected OS & credential paths**: Broad roots (`/`, `$HOME`, `/Users`) and credential/config trees (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.config`, `~/Library`, `%APPDATA%`, `%SystemRoot%`) are hard-blocked as workspaces — which also prevents any command from tampering with `~/.config/gemini-unbox/allowlist.json`.
-4. **External path escape detection**: Even when a command prefix (such as `rg *` or `cp *`) is saved in `allowlist.json`, if any argument references a path outside your authorized workspace roots (e.g. `../other-repo` or `~/.ssh`), `gemini-unbox` automatically pauses and shows the bottom approval bar instead of silently fast-passing.
+> **Set Up Once, Upgrade Anytime**: Gemini Desktop App Local MCP entries cannot be edited after creation. Keeping `Command` at `~/.local/bin/gemini-unbox` and `Args` empty means future binary upgrades (`gemini-unbox install`), environment overrides (`env.json`), and folder/command rules (`allowlist.json`) all take effect live without ever deleting or recreating the MCP entry. Open a **New Chat** after clicking **Connect**.
 
-## CLI Reference & Configuration
+## For AI Agents: Tool Contract & Execution Guide
+
+`gemini-unbox` intentionally exposes a **minimal 2-tool MCP surface** so LLM agents spend zero context tokens guessing between overlapping wrappers:
+
+| MCP Tool | Signature | Behavior |
+| :--- | :--- | :--- |
+| `host_run` | `{ "argv": string[], "cwd": string, "timeout_secs"?: number }` | Executes `argv` directly on the real host (`1–300s` timeout, default `60s`). Runs immediately with `0` popups (`"approval": "fast_pass"`) when `cwd` and `argv` match `allowlist.json`; otherwise opens the native approval bar and returns `exit_code`, `stdout`, and `stderr` in one step. |
+| `host_allowlist` | `{}` | Read-only inspection of `allowlist_path`, `allowed_roots`, `allowed_prefixes`, and `allowed_exact`. |
+
+### Best Practices When Calling `host_run`
+
+1. **Pass a Tokenized `argv` Array (Never a Shell String)**:
+   - Correct: `{"argv": ["git", "log", "-n", "5", "--oneline"], "cwd": "/Users/alice/projects/app"}`
+   - Wrong: `{"argv": ["git log -n 5"], ...}` (`INVALID_ARGS`) or passing `|`, `&&`, `>` directly to `git` (`gemini-unbox` spawns OS processes directly without a shell).
+2. **Always Specify a Concrete Project `cwd`**:
+   - Never pass `/`, `~`, `/Users`, `~/.ssh`, `~/.config`, `~/Library`, `%APPDATA%`, or `%SystemRoot%` as `cwd` — they are rejected immediately with `CWD_FORBIDDEN`.
+3. **Prefer Direct CLI Binaries Over `sh -c` / `python -c`**:
+   - Direct binaries (`git`, `cargo`, `rg`, `fd`, `gh`, `npm`, `pytest`, `docker`) let the user grant scoped `Always Allow` prefixes (such as `cargo test *`). Shells and script interpreters (`sh`, `bash`, `python`, `node`, `npx`, `uv run`) are restricted to one-time `Allow Once` approval on every run.
+4. **Avoid Parallel Unapproved Bursts**:
+   - When running a command not yet in `allowlist.json`, issue one `host_run` call and wait for user confirmation rather than firing many distinct unapproved commands simultaneously (`in_flight_approvals` automatically coalesces identical retries onto the open persistent approval window).
+
+## CLI Reference
 
 ```bash
-gemini-unbox install                   # Self-install to ~/.local/bin, start/reload Aqua runner & copy Command
-gemini-unbox uninstall                 # Cleanly remove binary and macOS LaunchAgent
-gemini-unbox root add ~/Work/my-app    # Authorize a project folder from terminal
-gemini-unbox root list                 # List authorized project folders
-gemini-unbox allow cargo check         # Pre-approve a command prefix (or --exact for exact match)
-gemini-unbox revoke cargo check        # Remove a saved command rule from allowlist.json
-gemini-unbox list                      # Inspect all authorized folders, prefix rules & exact rules
-gemini-unbox ui status                 # Check current saved approval bar coordinates
-gemini-unbox ui reset                  # Reset approval bar position back to bottom-center
-gemini-unbox env set HTTPS_PROXY <url> # Configure global host env/proxy missing in GUI apps
-gemini-unbox env set K V --for <prog>  # Scope a custom variable strictly to one CLI
-gemini-unbox env list                  # Inspect custom variables (values are always masked)
+gemini-unbox install                   # Install to ~/.local/bin, start/reload macOS Aqua runner & copy Command path
+gemini-unbox uninstall                 # Remove binary and macOS LaunchAgent cleanly
+gemini-unbox doctor                    # Diagnose authorized roots, Aqua session runner & discovered host CLIs
+gemini-unbox list                      # Show authorized workspace folders, prefix rules & exact rules
+gemini-unbox root add ~/Work/my-app    # Pre-authorize a project directory from terminal
+gemini-unbox root remove ~/Work/my-app # Revoke a project directory from allowlist.json
+gemini-unbox allow cargo check         # Add a prefix rule (or `allow --exact <prog> ...` for exact match)
+gemini-unbox revoke cargo check        # Remove a prefix or exact command rule from allowlist.json
+gemini-unbox ui status                 # Inspect saved approval bar coordinates
+gemini-unbox ui reset                  # Snap approval bar back to default bottom-center above Gemini's input box
+gemini-unbox env set HTTPS_PROXY <url> # Inject global host env/proxy missing in GUI apps (stored 0600 in env.json)
+gemini-unbox env set K V --for <prog>  # Scope an environment variable strictly to a single executable
+gemini-unbox env list                  # List configured variables (values are always masked)
 gemini-unbox copy-desc                 # Copy recommended Gemini App Description to clipboard
-gemini-unbox doctor                    # Diagnose roots, live Aqua runner & host CLI tools
 ```
 
-Optional environment variables & CLI overrides:
-- `GEMINI_UNBOX_ALLOWED_ROOTS` or `--root <DIR>`: additional workspace roots (`:`-separated on macOS, `;`-separated on Windows)
-- `GEMINI_UNBOX_ALLOWLIST_PATH` or `--allowlist <FILE>`: custom path to `allowlist.json`
-- `GEMINI_UNBOX_ENV_PATH`: custom path to `env.json` (`0600` custom environment overrides)
-- `GEMINI_UNBOX_INSTALL_DIR`: custom target directory for `gemini-unbox install` (default `~/.local/bin`)
+### Real-Time macOS `Aqua` Session Architecture
 
-## Real-Time macOS `Aqua` Session Runner (Keychain & Native HUD Bar)
-
-On macOS, desktop AI apps spawn Local MCP subprocesses inside an isolated `Background` launchd session where `login.keychain-db` is locked (`errSecInteractionNotAllowed`) and desktop GUI windows are unavailable.
-
-- **`gemini-unbox install`** registers a lightweight per-user `LaunchAgent` (`io.gemini-unbox.runner`, `LimitLoadToSessionType = Aqua`) listening on a `0600` Unix Domain Socket (`~/.config/gemini-unbox/runner.sock`).
-- **Live Keychain + Native AppKit HUD**: Approved commands execute inside your real `Aqua` session (so `gh`, `glab`, `git` credential helpers, cloud CLIs, and SSH agents work live without stale token snapshots), and the frosted-glass `NSPanel` approval bar renders cleanly at the bottom of your active screen without blocking Gemini App's scroll view.
+Desktop AI apps on macOS launch Local MCP stdio processes inside a restricted `Background` launchd session where `login.keychain-db` is locked and desktop window servers are isolated. `gemini-unbox install` registers a lightweight `KeepAlive` per-user `LaunchAgent` (`io.gemini-unbox.runner`, `LimitLoadToSessionType = Aqua`) bound to a `0600` Unix Domain Socket (`~/.config/gemini-unbox/runner.sock`), giving approved commands live Keychain/SSH access and rendering the native AppKit approval bar directly on Gemini's window.
 
 ## License
 
