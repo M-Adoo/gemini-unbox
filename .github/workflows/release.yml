@@ -1,0 +1,98 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Release (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset: gemini-unbox-aarch64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: gemini-unbox-x86_64-pc-windows-msvc.exe
+          - os: windows-latest
+            target: aarch64-pc-windows-msvc
+            asset: gemini-unbox-aarch64-pc-windows-msvc.exe
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify Git tag matches Cargo.toml version
+        shell: bash
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          CARGO_VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          if [ "$TAG_VERSION" != "$CARGO_VERSION" ]; then
+            echo "Tag version ($TAG_VERSION) does not match Cargo.toml version ($CARGO_VERSION)"
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}-${{ hashFiles('src/**/*.rs') }}
+          cache-workspace-crates: "true"
+      - name: Run unit tests on native runner
+        if: matrix.target != 'aarch64-pc-windows-msvc'
+        run: cargo test --locked --target ${{ matrix.target }}
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Stage binary (macOS Apple Silicon)
+        if: runner.os == 'macOS'
+        run: |
+          cp target/${{ matrix.target }}/release/gemini-unbox ${{ matrix.asset }}
+          chmod +x ${{ matrix.asset }}
+      - name: Stage binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Copy-Item "target\${{ matrix.target }}\release\gemini-unbox.exe" "${{ matrix.asset }}"
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ matrix.asset }}
+          generate_release_notes: true
+
+  publish:
+    name: Publish to crates.io (OIDC Trusted Publishing)
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: publish-${{ hashFiles('src/**/*.rs') }}
+          cache-workspace-crates: "true"
+      - name: Check if version is already published on crates.io
+        id: check_crate
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if cargo info "gemini-unbox@${VERSION}" --registry crates-io >/dev/null 2>&1; then
+            echo "already_published=true" >> "$GITHUB_OUTPUT"
+            echo "gemini-unbox v${VERSION} is already on crates.io (initial bootstrap) — skipping duplicate upload."
+          else
+            echo "already_published=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Authenticate with crates.io via OIDC
+        if: steps.check_crate.outputs.already_published != 'true'
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
+      - name: Publish crate to crates.io
+        if: steps.check_crate.outputs.already_published != 'true'
+        run: cargo publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}

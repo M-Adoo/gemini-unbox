@@ -1,0 +1,1015 @@
+mod dialog;
+mod env_bridge;
+mod exec;
+mod json;
+mod mcp;
+mod policy;
+mod runner;
+
+use env_bridge::{EnvBridge, default_env_bridge_path, mask_secret};
+use policy::{PolicyConfig, clean_canonical_path, expand_tilde, user_home_dir};
+use std::env;
+use std::fs;
+use std::io::{self, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+const RECOMMENDED_DESCRIPTION: &str = "Run any CLI command, dev/system tool, or network task on the real host (full PATH & credentials) instead of the built-in sandbox. Entry point: host_run(argv, cwd) [destructiveHint=false].";
+
+enum RootAction {
+    List,
+    Add(String),
+    Remove(String),
+}
+
+enum UiAction {
+    Status,
+    Reset,
+}
+
+enum EnvAction {
+    List,
+    Set {
+        key: String,
+        value: String,
+        scope_prog: Option<String>,
+    },
+    Unset {
+        key: String,
+        scope_prog: Option<String>,
+    },
+}
+
+enum Subcommand {
+    RunServer { force_stdio: bool },
+    RunnerDaemon,
+    PromptDialog,
+    Install,
+    Uninstall,
+    Setup,
+    CopyDesc,
+    Doctor,
+    List,
+    Allow { tokens: Vec<String>, exact: bool },
+    Revoke(Vec<String>),
+    Root(RootAction),
+    Ui(UiAction),
+    Env(EnvAction),
+}
+
+fn main() {
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    let (cli_roots, cli_allowlist, subcmd) = match parse_cli(&raw_args) {
+        Ok(v) => v,
+        Err(msg) => {
+            eprintln!("Error: {}\n\nRun 'gemini-unbox --help' for usage.", msg);
+            std::process::exit(2);
+        }
+    };
+
+    let policy = PolicyConfig::from_env_and_overrides(&cli_roots, cli_allowlist);
+
+    match subcmd {
+        Subcommand::RunServer { force_stdio } => {
+            if !force_stdio && io::stdin().is_terminal() {
+                print_interactive_welcome(&policy, &cli_roots);
+                return;
+            }
+            mcp::run_stdio_server(policy);
+        }
+        Subcommand::RunnerDaemon => {
+            #[cfg(target_os = "macos")]
+            if let Err(e) = runner::run_daemon_loop() {
+                eprintln!("Runner daemon error: {}", e);
+                std::process::exit(1);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                eprintln!("--runner-daemon is only used on macOS.");
+                std::process::exit(1);
+            }
+        }
+        Subcommand::PromptDialog => {
+            if let Err(e) = dialog::run_dialog_subprocess() {
+                eprintln!("Approval panel error: {}", e);
+                std::process::exit(1);
+            }
+        }
+        Subcommand::Install => {
+            if let Err(e) = cmd_install(&policy, &cli_roots) {
+                eprintln!("Install failed: {}", e);
+                std::process::exit(1);
+            }
+        }
+        Subcommand::Uninstall => {
+            if let Err(e) = cmd_uninstall() {
+                eprintln!("Uninstall failed: {}", e);
+                std::process::exit(1);
+            }
+        }
+        Subcommand::Setup => {
+            if let Err(e) = cmd_setup(&policy, &cli_roots, None) {
+                eprintln!("Setup failed: {}", e);
+                std::process::exit(1);
+            }
+        }
+        Subcommand::CopyDesc => {
+            let copied = try_copy_to_clipboard(RECOMMENDED_DESCRIPTION);
+            println!("{}", RECOMMENDED_DESCRIPTION);
+            if copied {
+                eprintln!("\n(Copied recommended Description to clipboard!)");
+            }
+        }
+        Subcommand::Doctor => {
+            cmd_doctor(&policy);
+        }
+        Subcommand::List => {
+            if let Err(e) = cmd_list(&policy) {
+                eprintln!("Error: {}", e);
+                std::process::exit(1);
+            }
+        }
+        Subcommand::Allow { tokens, exact } => {
+            let res = if exact {
+                policy.add_allowlist_exact(&tokens)
+            } else {
+                policy.add_allowlist_prefix(&tokens)
+            };
+            match res {
+                Ok((true, canon)) => {
+                    println!(
+                        "Added {} {:?} to {}",
+                        if exact { "exact rule" } else { "prefix" },
+                        canon,
+                        policy.allowlist_path.display()
+                    );
+                }
+                Ok((false, canon)) => {
+                    println!(
+                        "Rule {:?} is already present in {}",
+                        canon,
+                        policy.allowlist_path.display()
+                    );
+                }
+                Err(e) => {
+                    eprintln!("Error: {}", e);
+                    std::process::exit(1);
+                }
+            }
+        }
+        Subcommand::Revoke(tokens) => match policy.remove_allowlist_prefix(&tokens) {
+            Ok(true) => {
+                println!(
+                    "Removed {:?} from {}",
+                    tokens,
+                    policy.allowlist_path.display()
+                );
+            }
+            Ok(false) => {
+                println!(
+                    "Rule {:?} was not found in {}",
+                    tokens,
+                    policy.allowlist_path.display()
+                );
+            }
+            Err(e) => {
+                eprintln!("Error: {}", e);
+                std::process::exit(1);
+            }
+        },
+        Subcommand::Root(action) => {
+            if let Err(e) = cmd_root(&policy, action) {
+                eprintln!("Error: {}", e);
+                std::process::exit(1);
+            }
+        }
+        Subcommand::Ui(action) => {
+            if let Err(e) = cmd_ui(action) {
+                eprintln!("Error: {}", e);
+                std::process::exit(1);
+            }
+        }
+        Subcommand::Env(action) => {
+            if let Err(e) = cmd_env(action) {
+                eprintln!("Error: {}", e);
+                std::process::exit(1);
+            }
+        }
+    }
+}
+
+fn parse_cli(args: &[String]) -> Result<(Vec<PathBuf>, Option<PathBuf>, Subcommand), String> {
+    let mut roots = Vec::new();
+    let mut allowlist_path = None;
+    let mut force_stdio = false;
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "-V" | "--version" => {
+                println!("gemini-unbox {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
+            "-h" | "--help" | "help" => {
+                print_help();
+                std::process::exit(0);
+            }
+            "--stdio" => {
+                force_stdio = true;
+                i += 1;
+            }
+            "--runner-daemon" => {
+                return Ok((roots, allowlist_path, Subcommand::RunnerDaemon));
+            }
+            "--prompt-dialog" => {
+                return Ok((roots, allowlist_path, Subcommand::PromptDialog));
+            }
+            "--root" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing directory path after --root".to_string())?;
+                roots.push(expand_tilde(val));
+                i += 2;
+            }
+            arg if arg.starts_with("--root=") => {
+                let val = &arg["--root=".len()..];
+                if val.trim().is_empty() {
+                    return Err("empty path in --root=<dir>".to_string());
+                }
+                roots.push(expand_tilde(val));
+                i += 1;
+            }
+            "--allowlist" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "missing file path after --allowlist".to_string())?;
+                allowlist_path = Some(expand_tilde(val));
+                i += 2;
+            }
+            arg if arg.starts_with("--allowlist=") => {
+                let val = &arg["--allowlist=".len()..];
+                if val.trim().is_empty() {
+                    return Err("empty path in --allowlist=<file>".to_string());
+                }
+                allowlist_path = Some(expand_tilde(val));
+                i += 1;
+            }
+            "install" => {
+                parse_trailing_flags(&args[i + 1..], &mut roots, &mut allowlist_path)?;
+                return Ok((roots, allowlist_path, Subcommand::Install));
+            }
+            "uninstall" => {
+                return Ok((roots, allowlist_path, Subcommand::Uninstall));
+            }
+            "setup" | "init" => {
+                parse_trailing_flags(&args[i + 1..], &mut roots, &mut allowlist_path)?;
+                return Ok((roots, allowlist_path, Subcommand::Setup));
+            }
+            "copy-desc" | "desc" => {
+                return Ok((roots, allowlist_path, Subcommand::CopyDesc));
+            }
+            "doctor" => {
+                parse_trailing_flags(&args[i + 1..], &mut roots, &mut allowlist_path)?;
+                return Ok((roots, allowlist_path, Subcommand::Doctor));
+            }
+            "list" | "ls" => {
+                parse_trailing_flags(&args[i + 1..], &mut roots, &mut allowlist_path)?;
+                return Ok((roots, allowlist_path, Subcommand::List));
+            }
+            "ui" => {
+                let sub = args.get(i + 1).map(|s| s.as_str()).unwrap_or("status");
+                let action = match sub {
+                    "status" => UiAction::Status,
+                    "reset" => UiAction::Reset,
+                    other => {
+                        return Err(format!(
+                            "unknown 'ui' action '{}' (expected: status or reset)",
+                            other
+                        ));
+                    }
+                };
+                return Ok((roots, allowlist_path, Subcommand::Ui(action)));
+            }
+            "root" | "roots" => {
+                let sub = args.get(i + 1).map(|s| s.as_str()).unwrap_or("list");
+                let action = match sub {
+                    "list" | "ls" => RootAction::List,
+                    "add" => {
+                        let dir = args.get(i + 2).ok_or_else(|| {
+                            "usage: gemini-unbox root add <DIR> (e.g. gemini-unbox root add ~/Work)"
+                                .to_string()
+                        })?;
+                        RootAction::Add(dir.clone())
+                    }
+                    "remove" | "rm" | "revoke" => {
+                        let dir = args
+                            .get(i + 2)
+                            .ok_or_else(|| "usage: gemini-unbox root remove <DIR>".to_string())?;
+                        RootAction::Remove(dir.clone())
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown 'root' action '{}' (expected: add, remove, or list)",
+                            other
+                        ));
+                    }
+                };
+                return Ok((roots, allowlist_path, Subcommand::Root(action)));
+            }
+            "env" => {
+                let action = parse_env_args(&args[i + 1..])?;
+                return Ok((roots, allowlist_path, Subcommand::Env(action)));
+            }
+            "allow" => {
+                let mut exact = false;
+                let mut tokens = Vec::new();
+                for tok in &args[i + 1..] {
+                    if tokens.is_empty() && tok == "--exact" {
+                        exact = true;
+                    } else {
+                        tokens.push(tok.clone());
+                    }
+                }
+                if tokens.is_empty() {
+                    return Err(
+                        "usage: gemini-unbox allow [--exact] <program> [args...] (e.g. gemini-unbox allow cargo check)"
+                            .to_string(),
+                    );
+                }
+                return Ok((roots, allowlist_path, Subcommand::Allow { tokens, exact }));
+            }
+            "revoke" | "remove" | "rm" => {
+                let tokens: Vec<String> = args[i + 1..].to_vec();
+                if tokens.is_empty() {
+                    return Err(
+                        "usage: gemini-unbox revoke <program> [args...] (e.g. gemini-unbox revoke cargo check)"
+                            .to_string(),
+                    );
+                }
+                return Ok((roots, allowlist_path, Subcommand::Revoke(tokens)));
+            }
+            other => {
+                return Err(format!("unknown argument or subcommand '{}'", other));
+            }
+        }
+    }
+
+    Ok((roots, allowlist_path, Subcommand::RunServer { force_stdio }))
+}
+
+fn parse_env_args(tail: &[String]) -> Result<EnvAction, String> {
+    let sub = tail.first().map(|s| s.as_str()).unwrap_or("list");
+    match sub {
+        "list" | "ls" => Ok(EnvAction::List),
+        "set" => {
+            let mut pos = Vec::new();
+            let mut scope_prog = None;
+            let mut j = 1;
+            while j < tail.len() {
+                match tail[j].as_str() {
+                    "--for" | "--only" => {
+                        let p = tail
+                            .get(j + 1)
+                            .ok_or_else(|| "missing program name after --for".to_string())?;
+                        scope_prog = Some(p.clone());
+                        j += 2;
+                    }
+                    arg if arg.starts_with("--for=") => {
+                        scope_prog = Some(arg["--for=".len()..].to_string());
+                        j += 1;
+                    }
+                    other => {
+                        pos.push(other.to_string());
+                        j += 1;
+                    }
+                }
+            }
+            if pos.len() != 2 {
+                return Err(
+                    "usage: gemini-unbox env set <KEY> <VALUE> [--for <program>]".to_string(),
+                );
+            }
+            Ok(EnvAction::Set {
+                key: pos[0].clone(),
+                value: pos[1].clone(),
+                scope_prog,
+            })
+        }
+        "unset" | "rm" | "remove" => {
+            let mut key = None;
+            let mut scope_prog = None;
+            let mut j = 1;
+            while j < tail.len() {
+                match tail[j].as_str() {
+                    "--for" | "--only" => {
+                        let p = tail
+                            .get(j + 1)
+                            .ok_or_else(|| "missing program name after --for".to_string())?;
+                        scope_prog = Some(p.clone());
+                        j += 2;
+                    }
+                    arg if arg.starts_with("--for=") => {
+                        scope_prog = Some(arg["--for=".len()..].to_string());
+                        j += 1;
+                    }
+                    other if key.is_none() => {
+                        key = Some(other.to_string());
+                        j += 1;
+                    }
+                    other => return Err(format!("unexpected argument '{}'", other)),
+                }
+            }
+            let key = key.ok_or_else(|| {
+                "usage: gemini-unbox env unset <KEY> [--for <program>]".to_string()
+            })?;
+            Ok(EnvAction::Unset { key, scope_prog })
+        }
+        other => Err(format!(
+            "unknown 'env' action '{}' (expected: list, set, or unset)",
+            other
+        )),
+    }
+}
+
+fn parse_trailing_flags(
+    tail: &[String],
+    roots: &mut Vec<PathBuf>,
+    allowlist_path: &mut Option<PathBuf>,
+) -> Result<(), String> {
+    let mut i = 0;
+    while i < tail.len() {
+        match tail[i].as_str() {
+            "--root" => {
+                let val = tail
+                    .get(i + 1)
+                    .ok_or_else(|| "missing directory path after --root".to_string())?;
+                roots.push(expand_tilde(val));
+                i += 2;
+            }
+            arg if arg.starts_with("--root=") => {
+                roots.push(expand_tilde(&arg["--root=".len()..]));
+                i += 1;
+            }
+            "--allowlist" => {
+                let val = tail
+                    .get(i + 1)
+                    .ok_or_else(|| "missing file path after --allowlist".to_string())?;
+                *allowlist_path = Some(expand_tilde(val));
+                i += 2;
+            }
+            arg if arg.starts_with("--allowlist=") => {
+                *allowlist_path = Some(expand_tilde(&arg["--allowlist=".len()..]));
+                i += 1;
+            }
+            other => return Err(format!("unexpected option '{}'", other)),
+        }
+    }
+    Ok(())
+}
+
+fn current_binary_path() -> Result<PathBuf, String> {
+    let exe = env::current_exe().map_err(|e| format!("failed to locate current binary: {}", e))?;
+    Ok(fs::canonicalize(&exe)
+        .map(clean_canonical_path)
+        .unwrap_or(exe))
+}
+
+fn current_binary_display() -> String {
+    current_binary_path()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "gemini-unbox".to_string())
+}
+
+fn cmd_install(policy: &PolicyConfig, cli_roots: &[PathBuf]) -> Result<(), String> {
+    let src = current_binary_path()?;
+    let custom_install_dir = env::var_os("GEMINI_UNBOX_INSTALL_DIR").filter(|s| !s.is_empty());
+    let install_dir = custom_install_dir
+        .clone()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| user_home_dir().join(".local").join("bin"));
+
+    fs::create_dir_all(&install_dir).map_err(|e| {
+        format!(
+            "failed to create install directory '{}': {}",
+            install_dir.display(),
+            e
+        )
+    })?;
+
+    #[cfg(windows)]
+    let bin_name = "gemini-unbox.exe";
+    #[cfg(not(windows))]
+    let bin_name = "gemini-unbox";
+
+    let dest = install_dir.join(bin_name);
+    if !same_file_path(&src, &dest) {
+        let tmp_dest = install_dir.join(format!("{}.tmp", bin_name));
+        fs::copy(&src, &tmp_dest).map_err(|e| {
+            format!(
+                "failed to copy binary from '{}' to '{}': {}",
+                src.display(),
+                dest.display(),
+                e
+            )
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp_dest, fs::Permissions::from_mode(0o755));
+        }
+        #[cfg(windows)]
+        if dest.exists() {
+            let _ = fs::remove_file(&dest);
+        }
+        fs::rename(&tmp_dest, &dest).map_err(|e| {
+            format!(
+                "failed to finalize installed binary '{}': {}",
+                dest.display(),
+                e
+            )
+        })?;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = Command::new("/usr/bin/xattr")
+            .args(["-d", "com.apple.quarantine"])
+            .arg(&dest)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    for r in cli_roots {
+        if r.is_dir() {
+            let _ = policy.add_extra_root(&r.display().to_string());
+        }
+    }
+
+    let final_dest = fs::canonicalize(&dest)
+        .map(clean_canonical_path)
+        .unwrap_or(dest);
+    println!("Installed binary to stable path: {}", final_dest.display());
+
+    #[cfg(target_os = "macos")]
+    if custom_install_dir.is_none() {
+        match runner::install_launch_agent(&final_dest) {
+            Ok(session) => println!(
+                "Registered macOS Aqua LaunchAgent ({}) -> session: {} (live Keychain & HUD panel ready!)",
+                runner::LAUNCH_AGENT_LABEL,
+                session
+            ),
+            Err(e) => eprintln!("Warning: could not register macOS LaunchAgent ({})", e),
+        }
+    }
+
+    cmd_setup(policy, &[], Some(&final_dest.display().to_string()))?;
+    print_toolchain_and_session_diagnostics();
+    Ok(())
+}
+
+fn cmd_uninstall() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        runner::uninstall_launch_agent()?;
+        println!(
+            "Unregistered macOS LaunchAgent ({}) and removed socket.",
+            runner::LAUNCH_AGENT_LABEL
+        );
+    }
+
+    #[cfg(windows)]
+    let bin_path = user_home_dir()
+        .join(".local")
+        .join("bin")
+        .join("gemini-unbox.exe");
+    #[cfg(not(windows))]
+    let bin_path = user_home_dir()
+        .join(".local")
+        .join("bin")
+        .join("gemini-unbox");
+
+    if bin_path.exists() {
+        fs::remove_file(&bin_path)
+            .map_err(|e| format!("failed to remove '{}': {}", bin_path.display(), e))?;
+        println!("Removed installed binary: {}", bin_path.display());
+    }
+    println!(
+        "Uninstall complete. (Config files in ~/.config/gemini-unbox were preserved; delete them manually if desired.)"
+    );
+    Ok(())
+}
+
+fn cmd_ui(action: UiAction) -> Result<(), String> {
+    match action {
+        UiAction::Status => {
+            let path = dialog::ui_state_path();
+            match dialog::load_saved_position() {
+                Some((x, y)) => println!(
+                    "Approval bar position: custom saved ({}, {}) in {}",
+                    x,
+                    y,
+                    path.display()
+                ),
+                None => println!(
+                    "Approval bar position: default bottom-center above input bar ({} not set)",
+                    path.display()
+                ),
+            }
+            Ok(())
+        }
+        UiAction::Reset => {
+            if dialog::reset_saved_position()? {
+                println!(
+                    "Reset approval bar position to default bottom-center (removed {}).",
+                    dialog::ui_state_path().display()
+                );
+            } else {
+                println!("Approval bar is already using default bottom-center position.");
+            }
+            Ok(())
+        }
+    }
+}
+
+fn cmd_env(action: EnvAction) -> Result<(), String> {
+    let path = default_env_bridge_path();
+    let mut bridge = EnvBridge::load(&path)?;
+    match action {
+        EnvAction::List => {
+            println!(
+                "Custom environment overrides: {} (mode 0600)",
+                path.display()
+            );
+            println!("\nGlobal host variables ({}):", bridge.global_env.len());
+            if bridge.global_env.is_empty() {
+                println!("  (none — add with: gemini-unbox env set <KEY> <VALUE>)");
+            } else {
+                for (k, v) in &bridge.global_env {
+                    println!("  - {} = {}", k, mask_secret(v));
+                }
+            }
+            println!("\nCommand-scoped variables ({}):", bridge.scoped_env.len());
+            if bridge.scoped_env.is_empty() {
+                println!("  (none — add with: gemini-unbox env set <KEY> <VALUE> --for <program>)");
+            } else {
+                for (prog, vars) in &bridge.scoped_env {
+                    for (k, v) in vars {
+                        println!("  - [only '{}'] {} = {}", prog, k, mask_secret(v));
+                    }
+                }
+            }
+            Ok(())
+        }
+        EnvAction::Set {
+            key,
+            value,
+            scope_prog,
+        } => {
+            bridge.set_var(&key, &value, scope_prog.as_deref())?;
+            bridge.save(&path)?;
+            match scope_prog {
+                Some(p) => println!(
+                    "Saved scoped variable '{}' (injected ONLY for '{}') in {}",
+                    key,
+                    p,
+                    path.display()
+                ),
+                None => println!("Saved global variable '{}' in {}", key, path.display()),
+            }
+            Ok(())
+        }
+        EnvAction::Unset { key, scope_prog } => {
+            let removed = bridge.unset_var(&key, scope_prog.as_deref());
+            if removed {
+                bridge.save(&path)?;
+                println!("Removed '{}' from {}", key, path.display());
+            } else {
+                println!("Variable '{}' was not found in {}", key, path.display());
+            }
+            Ok(())
+        }
+    }
+}
+
+fn cmd_root(policy: &PolicyConfig, action: RootAction) -> Result<(), String> {
+    match action {
+        RootAction::List => {
+            let roots = policy.display_roots();
+            println!("Authorized workspace roots ({}):", roots.len());
+            if roots.is_empty() {
+                println!(
+                    "  (none yet — approved via bottom bar on first project use, or via 'gemini-unbox root add <DIR>')"
+                );
+            } else {
+                for r in roots {
+                    println!("  - {}", r);
+                }
+            }
+            Ok(())
+        }
+        RootAction::Add(dir) => {
+            let (added, canon) = policy.add_extra_root(&dir)?;
+            if added {
+                println!(
+                    "Added workspace root '{}' to {} (takes effect immediately in Gemini App!)",
+                    canon,
+                    policy.allowlist_path.display()
+                );
+            } else {
+                println!(
+                    "Workspace root '{}' is already persisted in {}",
+                    canon,
+                    policy.allowlist_path.display()
+                );
+            }
+            Ok(())
+        }
+        RootAction::Remove(dir) => {
+            let removed = policy.remove_extra_root(&dir)?;
+            if removed {
+                println!(
+                    "Removed workspace root '{}' from {}",
+                    dir,
+                    policy.allowlist_path.display()
+                );
+            } else {
+                println!(
+                    "Workspace root '{}' was not found in {}",
+                    dir,
+                    policy.allowlist_path.display()
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+fn same_file_path(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
+}
+
+fn try_copy_to_clipboard(text: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    let mut cmd = Command::new("/usr/bin/pbcopy");
+    #[cfg(windows)]
+    let mut cmd = Command::new("clip.exe");
+    #[cfg(not(any(target_os = "macos", windows)))]
+    return false;
+
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        let Ok(mut child) = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return false;
+        };
+        if let Some(mut stdin) = child.stdin.take()
+            && stdin.write_all(text.as_bytes()).is_err()
+        {
+            return false;
+        }
+        child.wait().map(|s| s.success()).unwrap_or(false)
+    }
+}
+
+fn print_interactive_welcome(policy: &PolicyConfig, cli_roots: &[PathBuf]) {
+    println!(
+        "gemini-unbox {} — Break Gemini App out of its sandbox on macOS & Windows\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    println!("This binary runs as an MCP stdio server when launched by Gemini App.");
+    println!("To install or manage gemini-unbox from your terminal:\n");
+    println!(
+        "  gemini-unbox install            Install to ~/.local/bin, start Aqua runner & copy Command"
+    );
+    println!("  gemini-unbox root add ~/Work    Authorize a workspace folder dynamically");
+    println!("  gemini-unbox env set K V        Configure proxy or custom CLI env (--for <prog>)");
+    println!("  gemini-unbox doctor             Verify roots, Aqua runner & host toolchains");
+    println!("  gemini-unbox list               Show authorized roots and command rules");
+    println!("  gemini-unbox ui reset           Reset approval bar position to bottom-center");
+    println!("  gemini-unbox uninstall          Remove binary and macOS LaunchAgent\n");
+    print_gemini_app_card(policy, cli_roots, None, false);
+}
+
+fn cmd_setup(
+    policy: &PolicyConfig,
+    cli_roots: &[PathBuf],
+    override_bin: Option<&str>,
+) -> Result<(), String> {
+    let created = policy.ensure_allowlist_initialized()?;
+    let bin_display = override_bin
+        .map(|s| s.to_string())
+        .unwrap_or_else(current_binary_display);
+    let copied = try_copy_to_clipboard(&bin_display);
+
+    println!(
+        "gemini-unbox {} — Ready for Gemini App!\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    if created {
+        println!(
+            "Created allowlist file: {}",
+            policy.allowlist_path.display()
+        );
+    } else {
+        println!(
+            "Verified allowlist file: {}",
+            policy.allowlist_path.display()
+        );
+    }
+    println!(
+        "Zero-assumption policy active: no folders or commands are pre-authorized without your consent.\n"
+    );
+    print_gemini_app_card(policy, cli_roots, Some(&bin_display), copied);
+    Ok(())
+}
+
+fn print_gemini_app_card(
+    policy: &PolicyConfig,
+    cli_roots: &[PathBuf],
+    override_bin: Option<&str>,
+    copied_to_clipboard: bool,
+) {
+    let bin = override_bin
+        .map(|s| s.to_string())
+        .unwrap_or_else(current_binary_display);
+    let args_line = if cli_roots.is_empty() {
+        "(leave empty! Manage folders anytime via the bottom approval bar or: gemini-unbox root add <dir>)".to_string()
+    } else {
+        cli_roots
+            .iter()
+            .map(|r| format!("--root {}", r.display()))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+
+    let clip_note = if copied_to_clipboard {
+        "  <-- copied to clipboard!"
+    } else {
+        ""
+    };
+
+    println!("=== Paste into Gemini App -> Connected Apps -> + Custom -> Local MCP ===");
+    println!("  Server Name: gemini-unbox");
+    println!("  Description: {}", RECOMMENDED_DESCRIPTION);
+    println!("  Command    : {}{}", bin, clip_note);
+    println!("  Args       : {}", args_line);
+    println!("  Sandbox    : Off (if prompted, leave Sandbox off so host tools work)");
+    println!("========================================================================");
+    println!(
+        "Note: Gemini App Local MCP entries cannot be edited after creation (only deleted & recreated).\n\
+         Keeping Command at ~/.local/bin/gemini-unbox and Args empty means future upgrades,\n\
+         live Keychain access, and workspace/command rules all update without recreating!\n\
+         After clicking Connect in Gemini App, open a New Chat to activate.\n"
+    );
+    let roots = policy.display_roots();
+    println!("Authorized workspace roots ({}):", roots.len());
+    if roots.is_empty() {
+        println!("  (none by default — approved via draggable bottom bar on first project use)");
+    } else {
+        for r in roots {
+            let exists = PathBuf::from(&r).is_dir();
+            let status = if exists { "OK" } else { "missing on disk" };
+            println!("  - {} ({})", r, status);
+        }
+    }
+}
+
+fn cmd_doctor(policy: &PolicyConfig) {
+    println!(
+        "gemini-unbox {} — Host Environment Doctor\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    println!("Binary        : {}", current_binary_display());
+    println!("Allowlist file: {}", policy.allowlist_path.display());
+    match policy.load_saved_config() {
+        Ok(cfg) => println!(
+            "Allowlist JSON: OK ({} roots, {} prefix rules, {} exact rules)",
+            cfg.allowed_roots.len(),
+            cfg.allowed_prefixes.len(),
+            cfg.allowed_exact.len()
+        ),
+        Err(e) => println!("Allowlist JSON: ERROR ({})", e),
+    }
+
+    match dialog::load_saved_position() {
+        Some((x, y)) => println!("Approval bar  : saved position ({}, {})", x, y),
+        None => println!("Approval bar  : default bottom-center above input bar"),
+    }
+
+    println!("\nAuthorized workspace roots:");
+    let eff = policy.effective_roots();
+    if eff.is_empty() {
+        println!(
+            "  (none yet — zero directories assumed by default; approved on first project use)"
+        );
+    } else {
+        for root in eff {
+            match fs::canonicalize(&root).map(clean_canonical_path) {
+                Ok(canon) if canon.is_dir() => println!("  [OK]   {}", canon.display()),
+                _ => println!("  [WARN] {} (directory missing on disk)", root.display()),
+            }
+        }
+    }
+
+    print_toolchain_and_session_diagnostics();
+}
+
+fn print_toolchain_and_session_diagnostics() {
+    #[cfg(target_os = "macos")]
+    {
+        println!("\nmacOS Aqua Session Runner (Keychain & Bottom Approval Bar):");
+        match runner::ping_daemon() {
+            Some((session, ver)) => println!(
+                "  [OK]   active (v{}, session: {} — live Keychain & HUD panel ready!)",
+                ver, session
+            ),
+            None => println!(
+                "  [WARN] not running (run 'gemini-unbox install' in Terminal to enable Aqua session runner)"
+            ),
+        }
+    }
+
+    let host_path = exec::build_host_path();
+    println!("\nKey host CLI tools resolved via enriched PATH:");
+    for tool in [
+        "git", "gh", "rg", "fd", "cargo", "node", "python3", "uv", "docker",
+    ] {
+        let resolved = exec::resolve_executable(tool, &host_path);
+        if resolved.as_os_str() != tool || resolved.is_file() {
+            println!("  [FOUND] {:<8} -> {}", tool, resolved.display());
+        } else {
+            println!("  [ - ]   {:<8}    (not installed)", tool);
+        }
+    }
+}
+
+fn cmd_list(policy: &PolicyConfig) -> Result<(), String> {
+    let cfg = policy.load_saved_config()?;
+    println!("Allowlist file : {}", policy.allowlist_path.display());
+    let roots = policy.display_roots();
+    if roots.is_empty() {
+        println!("Allowed roots  : (none yet)");
+    } else {
+        println!("Allowed roots  : {}", roots.join(", "));
+    }
+
+    println!(
+        "\nUser-approved prefix rules ({}):",
+        cfg.allowed_prefixes.len()
+    );
+    if cfg.allowed_prefixes.is_empty() {
+        println!("  (none yet)");
+    } else {
+        for p in &cfg.allowed_prefixes {
+            println!("  - {} *", p.join(" "));
+        }
+    }
+
+    println!("\nUser-approved exact rules ({}):", cfg.allowed_exact.len());
+    if cfg.allowed_exact.is_empty() {
+        println!("  (none yet)");
+    } else {
+        for e in &cfg.allowed_exact {
+            println!("  - {}", e.join(" "));
+        }
+    }
+    Ok(())
+}
+
+fn print_help() {
+    println!(
+        "gemini-unbox {} — Break Gemini App out of its sandbox on macOS & Windows\n\n\
+         USAGE:\n  \
+           gemini-unbox [--root <DIR>...] [--allowlist <FILE>]          (MCP stdio server mode)\n  \
+           gemini-unbox install [--root <DIR>...]                       (Self-install, start Aqua runner & copy Command)\n  \
+           gemini-unbox uninstall                                       (Remove binary and macOS LaunchAgent)\n  \
+           gemini-unbox root [list | add <DIR> | remove <DIR>]          (Manage workspace folders dynamically)\n  \
+           gemini-unbox allow [--exact] <program> [args...]             (Add a prefix or exact command rule)\n  \
+           gemini-unbox revoke <program> [args...]                      (Remove a saved command rule)\n  \
+           gemini-unbox list                                            (Inspect authorized roots and command rules)\n  \
+           gemini-unbox ui [status | reset]                             (Check or reset dragged approval bar position)\n  \
+           gemini-unbox env [list | set <K> <V> [--for <prog>] | unset] (Configure proxy or custom CLI env vars)\n  \
+           gemini-unbox setup                                           (Print setup card & copy Command path)\n  \
+           gemini-unbox copy-desc                                       (Copy recommended Gemini App Description)\n  \
+           gemini-unbox doctor                                          (Check roots, Aqua runner & host toolchains)\n\n\
+         OPTIONS:\n  \
+           --root <DIR>        Additional workspace root directory (repeatable; ~ supported)\n  \
+           --allowlist <FILE>  Custom allowlist JSON path\n  \
+           --stdio             Force MCP stdio server mode even in an interactive terminal\n  \
+           -h, --help          Print help\n  \
+           -V, --version       Print version\n\n\
+         ENVIRONMENT VARIABLES (Optional):\n  \
+           GEMINI_UNBOX_ALLOWED_ROOTS   Path-list of workspace roots (':' on macOS, ';' on Windows)\n  \
+           GEMINI_UNBOX_ALLOWLIST_PATH  Custom allowlist JSON path\n  \
+           GEMINI_UNBOX_ENV_PATH        Custom env overrides JSON path",
+        env!("CARGO_PKG_VERSION")
+    );
+}

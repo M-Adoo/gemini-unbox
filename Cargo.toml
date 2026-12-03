@@ -1,0 +1,20 @@
+[package]
+name = "gemini-unbox"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Break Gemini App out of its sandbox on macOS & Windows — zero-dependency Rust MCP host runner with a Gemini-anchored native approval bar"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/M-Adoo/gemini-unbox"
+keywords = ["mcp", "gemini", "sandbox", "ai-agent", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }{ binary-ext }"
+pkg-fmt = "bin"
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = true
