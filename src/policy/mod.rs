@@ -566,9 +566,9 @@ mod tests {
         let repo_a = canonicalize_clean(&repo_a).unwrap();
         let repo_b = canonicalize_clean(&repo_b).unwrap();
 
-        let script_sh_a = repo_a.join("scripts/deploy.sh");
-        let script_py_a = repo_a.join("scripts/gen.py");
-        let script_py_b = repo_b.join("scripts/gen.py");
+        let script_sh_a = repo_a.join("scripts").join("deploy.sh");
+        let script_py_a = repo_a.join("scripts").join("gen.py");
+        let script_py_b = repo_b.join("scripts").join("gen.py");
         fs::write(&script_sh_a, "#!/bin/sh\necho ok\n").unwrap();
         fs::write(&script_py_a, "print('a')\n").unwrap();
         fs::write(&script_py_b, "print('b')\n").unwrap();
