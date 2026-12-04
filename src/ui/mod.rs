@@ -72,6 +72,7 @@ pub fn spawn_companion_from_path(exe: &Path) {
 }
 
 /// Spawn detached `--companion` using `env::current_exe()` directly in the current session.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn spawn_companion_local() {
     if let Ok(exe) = env::current_exe() {
         spawn_companion_from_path(&exe);

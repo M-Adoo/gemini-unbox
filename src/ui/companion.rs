@@ -334,14 +334,15 @@ pub struct CompanionViewModel {
     pub version_text: &'static str,
     #[cfg_attr(not(windows), allow(dead_code))]
     pub header_title: String,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub auto_update_enabled: bool,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub auto_update_tooltip: &'static str,
     pub update_banner: Option<UpdateBannerVm>,
     // Drawer tab counts & full unpaginated item lists (used by macOS Dynamic Prism Island)
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub recent_total: usize,
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub rules_total: usize,
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub workspace_total: usize,
@@ -388,11 +389,12 @@ pub struct UpdateBannerVm {
 pub struct RecentRowVm {
     pub index: usize,
     pub label: String,
+    #[allow(dead_code)]
     pub tooltip: String,
     pub can_promote: bool,
 }
 
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub struct RecentDrawerItemVm {
     pub index: usize,
     pub command: String,
@@ -505,7 +507,7 @@ impl CompanionController {
         self.snapshot.available_update.is_some()
     }
 
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn is_busy(&self) -> bool {
         self.snapshot.active_cmd.is_some() || self.updating_target.is_some()
     }

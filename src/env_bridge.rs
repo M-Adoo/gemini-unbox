@@ -169,7 +169,6 @@ pub fn mask_secret(val: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
 
     #[test]
     fn scoped_env_never_leaks_to_other_programs() {
@@ -186,7 +185,7 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = fs::metadata(&tmp).unwrap().permissions().mode() & 0o777;
+            let mode = std::fs::metadata(&tmp).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
 
