@@ -42,11 +42,92 @@ pub struct BoundedSpawnOutput {
     pub stderr_truncated: bool,
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct ActiveExecRecord {
+    pid: u32,
+    label: String,
+    started_secs: u64,
+}
+
+pub fn active_exec_path() -> PathBuf {
+    crate::paths::config_dir().join("active_exec.json")
+}
+
+/// Read any currently executing host command label (auto-expiring stale records >180s).
+pub fn current_active_command_label() -> Option<String> {
+    let path = active_exec_path();
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let rec: ActiveExecRecord = serde_json::from_str(&raw).ok()?;
+    let now = crate::fs_store::now_unix_secs();
+    if now.saturating_sub(rec.started_secs) > 180 {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    Some(rec.label)
+}
+
+struct ActiveExecGuard {
+    #[cfg(not(test))]
+    pid: u32,
+}
+
+impl ActiveExecGuard {
+    fn start(argv: &[String]) -> Self {
+        #[cfg(not(test))]
+        {
+            let pid = std::process::id();
+            let prog = argv
+                .first()
+                .and_then(|s| s.rsplit(['/', '\\']).next())
+                .unwrap_or("exec");
+            let raw_label = match argv.get(1) {
+                Some(sub) if !sub.starts_with('-') => format!("{} {}…", prog, sub),
+                _ => format!("{}…", prog),
+            };
+            let label = crate::paths::truncate_end(&raw_label, 18);
+            let rec = ActiveExecRecord {
+                pid,
+                label,
+                started_secs: crate::fs_store::now_unix_secs(),
+            };
+            let path = active_exec_path();
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(json) = serde_json::to_string(&rec) {
+                let _ = std::fs::write(&path, json);
+            }
+            Self { pid }
+        }
+        #[cfg(test)]
+        {
+            let _ = argv;
+            Self {}
+        }
+    }
+}
+
+impl Drop for ActiveExecGuard {
+    fn drop(&mut self) {
+        #[cfg(not(test))]
+        {
+            let path = active_exec_path();
+            if let Ok(raw) = std::fs::read_to_string(&path)
+                && let Ok(rec) = serde_json::from_str::<ActiveExecRecord>(&raw)
+                && rec.pid == self.pid
+            {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+}
+
 pub fn run_command_direct(
     argv: &[String],
     cwd: &Path,
     timeout_secs: Option<u64>,
 ) -> Result<ExecResult, String> {
+    let _active_guard = ActiveExecGuard::start(argv);
     let timeout = Duration::from_secs(
         timeout_secs
             .unwrap_or(DEFAULT_TIMEOUT_SECS)

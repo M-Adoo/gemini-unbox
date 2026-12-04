@@ -31,7 +31,23 @@ pub struct EnvBridge {
 }
 
 pub fn default_env_bridge_path() -> PathBuf {
+    if let Some(custom) = std::env::var_os("GEMINI_UNBOX_ENV_PATH").filter(|s| !s.is_empty()) {
+        return match custom.to_str() {
+            Some(s) => crate::paths::expand_tilde(s),
+            None => PathBuf::from(custom),
+        };
+    }
     config_dir().join("env.json")
+}
+
+pub fn env_bridge_path_for(policy: &crate::policy::PolicyConfig) -> PathBuf {
+    if let Some(custom) = std::env::var_os("GEMINI_UNBOX_ENV_PATH").filter(|s| !s.is_empty()) {
+        return match custom.to_str() {
+            Some(s) => crate::paths::expand_tilde(s),
+            None => PathBuf::from(custom),
+        };
+    }
+    policy.state_dir().join("env.json")
 }
 
 impl EnvBridge {

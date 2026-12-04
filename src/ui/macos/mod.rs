@@ -4,5 +4,5 @@ pub mod companion;
 pub mod kit;
 pub mod toast;
 
-pub use companion::run_macos_companion;
+pub use companion::{diagnose_macos_companion, run_macos_companion};
 pub use toast::run_macos_toast;

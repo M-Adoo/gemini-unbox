@@ -9,12 +9,13 @@
 
 use crate::exec::ExecResult;
 use crate::fs_store::{now_unix_secs, sha256_bytes_hex, update_json_locked};
-use crate::history::{lookup_prior_allow_count, record_manual_execution};
+use crate::history::{
+    clear_recent_on_fast_pass, lookup_prior_allow_count, record_manual_execution,
+};
 use crate::installer::cleanup_default_install_dir;
 use crate::paths::shorten_home_path;
 use crate::policy::{
-    CommandRule, PolicyConfig, PolicyDecision, is_script_or_shell_argv, resolve_and_check_safe_dir,
-    validate_argv_basic,
+    CommandRule, PolicyConfig, PolicyDecision, resolve_and_check_safe_dir, validate_argv_basic,
 };
 use crate::prompts::{
     HOST_ALLOW_DESC, HOST_ALLOWLIST_DESC, HOST_EXEC_DESC, HOST_RUN_DESC, SERVER_INSTRUCTIONS,
@@ -593,10 +594,7 @@ fn execute_confirmed_and_record(
     timeout_secs: Option<u64>,
     persist_rule: bool,
 ) -> (Value, bool) {
-    if persist_rule
-        && !is_script_or_shell_argv(argv)
-        && let Ok(Some((rule, auth_cwd))) = policy.primary_promotion_rule(argv, cwd)
-    {
+    if persist_rule && let Ok(Some((rule, auth_cwd))) = policy.primary_promotion_rule(argv, cwd) {
         let _ = policy.apply_scope_rule(cwd, auth_cwd, &rule);
     }
 
@@ -697,10 +695,13 @@ fn run_host_check_or_fast_pass(policy: &PolicyConfig, args: Option<&Value>) -> (
 
     match decision {
         PolicyDecision::FastPass(matched) => match run_on_host(&argv, &cwd, timeout_secs) {
-            Ok(res) => (
-                exec_result_payload("fast_pass", &argv, &cwd, Some(&matched), res, None),
-                false,
-            ),
+            Ok(res) => {
+                clear_recent_on_fast_pass(policy, &argv, &cwd);
+                (
+                    exec_result_payload("fast_pass", &argv, &cwd, Some(&matched), res, None),
+                    false,
+                )
+            }
             Err(e) => (error_payload("EXEC_FAILED", &e), true),
         },
         PolicyDecision::NeedsApproval {

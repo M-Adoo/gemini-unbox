@@ -128,6 +128,19 @@ pub fn run_companion_process(policy: &PolicyConfig) -> Result<(), String> {
     }
 }
 
+/// Inspect live companion process, matched Gemini host window, and occlusion state.
+pub fn diagnose_companion_runtime(policy: &PolicyConfig) -> Vec<String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::diagnose_macos_companion(policy)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = policy;
+        Vec::new()
+    }
+}
+
 #[cfg(any(target_os = "macos", windows))]
 fn toast_slot_path() -> PathBuf {
     config_dir().join("toast.active")

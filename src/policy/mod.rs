@@ -1,14 +1,15 @@
 //! Layer 1: Zero-assumption workspace & command policy store (`allowlist.json`).
 //!
 //! Organized into focused submodules:
-//! - `rules`: Unified `CommandRule` / `ScopeRule`, executable normalization, interpreter guardrails.
+//! - `rules`: Unified `CommandRule` / `ScopeRule`, executable normalization, workspace-pinned
+//!   script allowlisting, and interpreter guardrails.
 //! - `workspace`: Protected OS/credential directory blocking and external path / symlink escape checks.
 
 pub mod rules;
 pub mod workspace;
 
 pub use rules::{
-    CommandRule, RuleKind, ScopeRule, is_path_qualified, is_script_or_shell_argv,
+    ArgvClassification, CommandRule, RuleKind, ScopeRule, classify_argv, is_path_qualified,
     normalize_program_name, primary_scope_rule, validate_argv_basic,
 };
 pub use workspace::resolve_and_check_safe_dir;
@@ -20,7 +21,8 @@ use crate::paths::{
     canonicalize_clean, config_dir, expand_tilde, paths_equal, state_dir_for_allowlist,
 };
 use rules::{
-    canonicalize_rule_tokens, rules_equal_normalized, tokens_match_exact, tokens_match_prefix,
+    canonicalize_and_validate_rule, normalize_tokens_for_revoke, rules_equal_normalized,
+    tokens_match_exact, tokens_match_prefix,
 };
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -191,33 +193,62 @@ impl PolicyConfig {
         let cfg = self.load_saved_config()?;
         let roots = self.effective_roots();
         let cwd_authorized = is_path_inside_roots(cwd, &roots);
-        let script_or_shell = is_script_or_shell_argv(argv);
-
-        let exact_match = if script_or_shell {
-            None
-        } else {
-            cfg.allowed_exact
-                .iter()
-                .find(|rule| tokens_match_exact(argv, rule))
-                .cloned()
-        };
-
-        let prefix_match = if script_or_shell {
-            None
-        } else {
-            cfg.allowed_prefixes
-                .iter()
-                .find(|prefix| tokens_match_prefix(argv, prefix))
-                .cloned()
-        };
 
         let mut check_roots = roots.clone();
         if !cwd_authorized {
             check_roots.push(cwd.to_path_buf());
         }
-        let external_path_arg = find_external_path_arg(&argv[1..], cwd, &check_roots);
 
-        if cwd_authorized && !script_or_shell {
+        let class = classify_argv(argv, cwd, &check_roots);
+
+        let (exact_match, prefix_match, arg_check_slice): (
+            Option<Vec<String>>,
+            Option<Vec<String>>,
+            &[String],
+        ) = match &class {
+            ArgvClassification::DynamicBlocked => (None, None, &argv[1..]),
+            ArgvClassification::FixedRunnerTask { exact_tokens } => {
+                let ex = cfg
+                    .allowed_exact
+                    .iter()
+                    .find(|rule| tokens_match_exact(exact_tokens, rule))
+                    .cloned();
+                (ex, None, &exact_tokens[1..])
+            }
+            ArgvClassification::WorkspaceScript {
+                normalized_argv, ..
+            } => {
+                let ex = cfg
+                    .allowed_exact
+                    .iter()
+                    .find(|rule| tokens_match_exact(normalized_argv, rule))
+                    .cloned();
+                let pr = cfg
+                    .allowed_prefixes
+                    .iter()
+                    .find(|prefix| tokens_match_prefix(normalized_argv, prefix))
+                    .cloned();
+                (ex, pr, &normalized_argv[1..])
+            }
+            ArgvClassification::StandardCli => {
+                let ex = cfg
+                    .allowed_exact
+                    .iter()
+                    .find(|rule| tokens_match_exact(argv, rule))
+                    .cloned();
+                let pr = cfg
+                    .allowed_prefixes
+                    .iter()
+                    .find(|prefix| tokens_match_prefix(argv, prefix))
+                    .cloned();
+                (ex, pr, &argv[1..])
+            }
+        };
+
+        let external_path_arg = find_external_path_arg(arg_check_slice, cwd, &check_roots);
+        let allow_fast = !matches!(class, ArgvClassification::DynamicBlocked);
+
+        if cwd_authorized && allow_fast {
             if let Some(tokens) = exact_match {
                 return Ok(PolicyDecision::FastPass(CommandRule {
                     kind: RuleKind::Exact,
@@ -234,7 +265,7 @@ impl PolicyConfig {
             }
         }
 
-        let cmd_already_covered = !script_or_shell
+        let cmd_already_covered = allow_fast
             && (exact_match.is_some() || (prefix_match.is_some() && external_path_arg.is_none()));
 
         Ok(PolicyDecision::NeedsApproval {
@@ -256,11 +287,11 @@ impl PolicyConfig {
         match rule {
             ScopeRule::FolderOnly => Ok(()),
             ScopeRule::Prefix(prefix) => {
-                let _ = self.add_allowlist_rule(RuleKind::Prefix, prefix)?;
+                let _ = self.add_allowlist_rule_in_dir(RuleKind::Prefix, prefix, Some(cwd))?;
                 Ok(())
             }
             ScopeRule::Exact(exact) => {
-                let _ = self.add_allowlist_rule(RuleKind::Exact, exact)?;
+                let _ = self.add_allowlist_rule_in_dir(RuleKind::Exact, exact, Some(cwd))?;
                 Ok(())
             }
         }
@@ -271,13 +302,17 @@ impl PolicyConfig {
         kind: RuleKind,
         tokens: &[String],
     ) -> Result<(bool, Vec<String>), String> {
-        let canonical = canonicalize_rule_tokens(tokens)?;
-        if is_script_or_shell_argv(&canonical) {
-            return Err(
-                "shells, script interpreters, and dynamic script runners cannot be permanently allowlisted; approve per run with Allow Once"
-                    .to_string(),
-            );
-        }
+        let cwd = env::current_dir().ok();
+        self.add_allowlist_rule_in_dir(kind, tokens, cwd.as_deref())
+    }
+
+    pub fn add_allowlist_rule_in_dir(
+        &self,
+        kind: RuleKind,
+        tokens: &[String],
+        base_cwd: Option<&Path>,
+    ) -> Result<(bool, Vec<String>), String> {
+        let canonical = canonicalize_and_validate_rule(kind, tokens, base_cwd)?;
         update_json_locked(&self.allowlist_path, true, |cfg: &mut SavedConfig| {
             cfg.version = 1;
             let list = match kind {
@@ -297,7 +332,8 @@ impl PolicyConfig {
     }
 
     pub fn remove_allowlist_any(&self, tokens: &[String]) -> Result<bool, String> {
-        let target = canonicalize_rule_tokens(tokens)?;
+        let cwd = env::current_dir().ok();
+        let target = normalize_tokens_for_revoke(tokens, cwd.as_deref())?;
         update_json_locked(&self.allowlist_path, true, |cfg: &mut SavedConfig| {
             cfg.version = 1;
             let before_p = cfg.allowed_prefixes.len();
@@ -311,7 +347,8 @@ impl PolicyConfig {
     }
 
     pub fn remove_allowlist_rule(&self, kind: RuleKind, tokens: &[String]) -> Result<bool, String> {
-        let target = canonicalize_rule_tokens(tokens)?;
+        let cwd = env::current_dir().ok();
+        let target = normalize_tokens_for_revoke(tokens, cwd.as_deref())?;
         update_json_locked(&self.allowlist_path, true, |cfg: &mut SavedConfig| {
             cfg.version = 1;
             let list = match kind {
@@ -335,13 +372,21 @@ impl PolicyConfig {
                 cwd_authorized,
                 cmd_already_covered,
                 external_path_arg,
-            } => Ok(primary_scope_rule(
-                argv,
-                cwd_authorized,
-                cmd_already_covered,
-                external_path_arg.is_some(),
-            )
-            .map(|rule| (rule, !cwd_authorized))),
+            } => {
+                let mut check_roots = self.effective_roots();
+                if !cwd_authorized {
+                    check_roots.push(cwd.to_path_buf());
+                }
+                Ok(primary_scope_rule(
+                    argv,
+                    cwd,
+                    &check_roots,
+                    cwd_authorized,
+                    cmd_already_covered,
+                    external_path_arg.is_some(),
+                )
+                .map(|rule| (rule, !cwd_authorized)))
+            }
         }
     }
 
@@ -469,6 +514,10 @@ mod tests {
 
     #[test]
     fn scope_rule_serde_and_syntactic_derivation_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = canonicalize_clean(tmp.path()).unwrap();
+        let roots = vec![repo.clone()];
+
         for rule in [
             ScopeRule::FolderOnly,
             ScopeRule::Prefix(s(&["cargo", "check"])),
@@ -482,6 +531,8 @@ mod tests {
         assert_eq!(
             primary_scope_rule(
                 &s(&["cargo", "check", "--all-targets"]),
+                &repo,
+                &roots,
                 false,
                 false,
                 false
@@ -489,33 +540,140 @@ mod tests {
             Some(ScopeRule::Prefix(s(&["cargo", "check"])))
         );
         assert_eq!(
-            primary_scope_rule(&s(&["ls", "-la"]), true, false, false),
+            primary_scope_rule(&s(&["ls", "-la"]), &repo, &roots, true, false, false),
             Some(ScopeRule::Prefix(s(&["ls"])))
         );
         assert_eq!(
-            primary_scope_rule(&s(&["rustc", "--version"]), true, false, false),
+            primary_scope_rule(
+                &s(&["rustc", "--version"]),
+                &repo,
+                &roots,
+                true,
+                false,
+                false
+            ),
             Some(ScopeRule::Exact(s(&["rustc", "--version"])))
         );
     }
 
     #[test]
-    fn shells_and_script_interpreters_never_offer_or_save_always_allow() {
+    fn inline_shells_and_bare_interpreters_blocked_while_workspace_scripts_and_runners_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_a = tmp.path().join("repo_a");
+        let repo_b = tmp.path().join("repo_b");
+        fs::create_dir_all(repo_a.join("scripts")).unwrap();
+        fs::create_dir_all(repo_b.join("scripts")).unwrap();
+        let repo_a = canonicalize_clean(&repo_a).unwrap();
+        let repo_b = canonicalize_clean(&repo_b).unwrap();
+
+        let script_sh_a = repo_a.join("scripts/deploy.sh");
+        let script_py_a = repo_a.join("scripts/gen.py");
+        let script_py_b = repo_b.join("scripts/gen.py");
+        fs::write(&script_sh_a, "#!/bin/sh\necho ok\n").unwrap();
+        fs::write(&script_py_a, "print('a')\n").unwrap();
+        fs::write(&script_py_b, "print('b')\n").unwrap();
+
+        let policy = PolicyConfig {
+            allowed_roots: vec![repo_a.clone(), repo_b.clone()],
+            allowlist_path: tmp.path().join("allowlist.json"),
+        };
+
+        // 1. Bare shells, inline code (-c / -e / -m), nonexistent scripts, and wrappers NEVER allowlist
         for blocked in [
-            &["sh", "build.sh"][..],
+            &["sh"][..],
+            &["python3"][..],
             &["/bin/zsh", "-c", "echo hi"][..],
+            &["python3", "-c", "import os"][..],
             &["python3", "-m", "http.server"][..],
-            &["node", "index.js"][..],
-            &["npx", "create-vite"][..],
-            &["uv", "run", "main.py"][..],
-            &["./deploy.sh"][..],
+            &["node", "-e", "process.exit(0)"][..],
+            &["sh", "missing_file.sh"][..],
+            &["./missing_deploy.sh"][..],
             &["cmd.exe", "/c", "dir"][..],
-            &["pwsh", "-File", "setup.ps1"][..],
+            &["pwsh", "-Command", "Get-ChildItem"][..],
             &["env", "FOO=1", "cargo", "test"][..],
+            &["sudo", "ls"][..],
         ] {
             let argv = s(blocked);
-            assert!(is_script_or_shell_argv(&argv));
-            assert!(primary_scope_rule(&argv, true, false, false).is_none());
+            assert!(
+                policy
+                    .primary_promotion_rule(&argv, &repo_a)
+                    .unwrap()
+                    .is_none(),
+                "expected blocked: {:?}",
+                argv
+            );
+            assert!(policy.add_allowlist_rule(RuleKind::Prefix, &argv).is_err());
         }
+
+        // 2. Concrete workspace Python & Shell script files pin to canonical path & isolate across repos
+        let (py_rule, _) = policy
+            .primary_promotion_rule(&s(&["python3", "scripts/gen.py", "--fast"]), &repo_a)
+            .unwrap()
+            .expect("workspace python script should derive rule");
+        assert_eq!(
+            py_rule,
+            ScopeRule::Prefix(vec![
+                "python3".to_string(),
+                script_py_a.display().to_string()
+            ])
+        );
+        policy.apply_scope_rule(&repo_a, false, &py_rule).unwrap();
+
+        // Fast-passes in repo_a with any internal flags/args, whether relative or `./`
+        assert!(matches!(
+            policy
+                .evaluate_command(&s(&["python3", "./scripts/gen.py", "--check"]), &repo_a)
+                .unwrap(),
+            PolicyDecision::FastPass(_)
+        ));
+        // NEVER cross-matches same-named `scripts/gen.py` inside repo_b!
+        assert!(matches!(
+            policy
+                .evaluate_command(&s(&["python3", "scripts/gen.py", "--check"]), &repo_b)
+                .unwrap(),
+            PolicyDecision::NeedsApproval { .. }
+        ));
+
+        // Direct `./scripts/deploy.sh` also pins cleanly
+        let (sh_rule, _) = policy
+            .primary_promotion_rule(&s(&["./scripts/deploy.sh", "--prod"]), &repo_a)
+            .unwrap()
+            .expect("workspace shell script should derive rule");
+        policy.apply_scope_rule(&repo_a, false, &sh_rule).unwrap();
+        assert!(matches!(
+            policy
+                .evaluate_command(&s(&["scripts/deploy.sh", "--dry-run"]), &repo_a)
+                .unwrap(),
+            PolicyDecision::FastPass(_)
+        ));
+
+        // 3. Task / package runners (`uv run pytest`, `npx tsc --noEmit`) allow Exact rules ONLY
+        let (uv_rule, _) = policy
+            .primary_promotion_rule(&s(&["uv", "run", "pytest"]), &repo_a)
+            .unwrap()
+            .expect("fixed uv run task should derive Exact rule");
+        assert_eq!(uv_rule, ScopeRule::Exact(s(&["uv", "run", "pytest"])));
+        assert!(
+            policy
+                .add_allowlist_rule(RuleKind::Prefix, &s(&["uv", "run", "pytest"]))
+                .is_err()
+        );
+        policy.apply_scope_rule(&repo_a, false, &uv_rule).unwrap();
+        assert!(matches!(
+            policy
+                .evaluate_command(&s(&["uv", "run", "pytest"]), &repo_a)
+                .unwrap(),
+            PolicyDecision::FastPass(CommandRule {
+                kind: RuleKind::Exact,
+                ..
+            })
+        ));
+        assert!(matches!(
+            policy
+                .evaluate_command(&s(&["uv", "run", "pytest", "-k", "other"]), &repo_a)
+                .unwrap(),
+            PolicyDecision::NeedsApproval { .. }
+        ));
     }
 
     #[test]

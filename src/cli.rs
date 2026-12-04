@@ -35,6 +35,7 @@ enum UiCmd {
     Show,
     Hide,
     Reset,
+    Toast,
 }
 
 enum EnvAction {
@@ -216,7 +217,7 @@ pub fn run() {
             }
         }
         Subcommand::Ui(action) => {
-            if let Err(e) = cmd_ui(action) {
+            if let Err(e) = cmd_ui(&policy, action) {
                 eprintln!("Error: {}", e);
                 std::process::exit(1);
             }
@@ -539,9 +540,10 @@ fn parse_subcommand(
                 "show" => UiCmd::Show,
                 "hide" => UiCmd::Hide,
                 "reset" => UiCmd::Reset,
+                "toast" => UiCmd::Toast,
                 other => {
                     return Err(format!(
-                        "unknown 'ui' action '{}' (expected: status, show, hide, or reset)",
+                        "unknown 'ui' action '{}' (expected: status, show, hide, reset, or toast)",
                         other
                     ));
                 }
@@ -830,7 +832,7 @@ fn cmd_uninstall() -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_ui(action: UiCmd) -> Result<(), String> {
+fn cmd_ui(policy: &PolicyConfig, action: UiCmd) -> Result<(), String> {
     match action {
         UiCmd::Status => {
             let st = ui::load_saved_ui_state();
@@ -842,9 +844,13 @@ fn cmd_ui(action: UiCmd) -> Result<(), String> {
                 st.bottom_offset,
                 ui::ui_state_path().display()
             );
+            for line in ui::diagnose_companion_runtime(policy) {
+                println!("{}", line);
+            }
             Ok(())
         }
         UiCmd::Show => {
+            ui::stop_companion_process();
             ui::set_ui_hidden_state(false)?;
             runner::ensure_companion_running();
             println!("Companion capsule enabled and launched at Gemini's bottom-right corner.");
@@ -856,6 +862,7 @@ fn cmd_ui(action: UiCmd) -> Result<(), String> {
             Ok(())
         }
         UiCmd::Reset => {
+            ui::stop_companion_process();
             let _ = ui::reset_saved_position_state()?;
             runner::ensure_companion_running();
             println!(
@@ -863,6 +870,11 @@ fn cmd_ui(action: UiCmd) -> Result<(), String> {
                 ui::DEFAULT_RIGHT_INSET,
                 ui::DEFAULT_BOTTOM_OFFSET
             );
+            Ok(())
+        }
+        UiCmd::Toast => {
+            ui::notify_update_available(env!("CARGO_PKG_VERSION"), "0.2.0");
+            println!("Spawned focus-safe update notification banner at top-right.");
             Ok(())
         }
     }

@@ -47,6 +47,7 @@ impl LogicalRect {
 }
 
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct PanelSizing {
     pub collapsed_w: f64,
     pub collapsed_update_extra_w: f64,
@@ -56,6 +57,7 @@ pub struct PanelSizing {
     pub expanded_update_extra_h: f64,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 impl PanelSizing {
     pub const fn size_for(self, mode: PanelMode, has_update: bool) -> (f64, f64) {
         match mode {
