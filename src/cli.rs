@@ -339,7 +339,7 @@ fn cmd_update(opts: &UpdateOptions) -> Result<(), String> {
                 ui::notify_update_installed(&previous_ver, &installed_ver, false);
             } else {
                 println!(
-                    "Note: Companion UI & Aqua runner reloaded live (open a New Chat in Gemini App only if MCP tool schemas changed)."
+                    "Note: Companion UI & Aqua runner reloaded live (start a new Task in Gemini App only if MCP tool schemas changed)."
                 );
             }
         }
@@ -1117,7 +1117,7 @@ fn print_gemini_app_card(
         "Note: Gemini App Local MCP entries cannot be edited after creation (only deleted & recreated).\n\
          Keeping Command at ~/.local/bin/gemini-unbox and Args empty means future upgrades,\n\
          live Keychain access, and workspace/command rules all update without recreating!\n\
-         After clicking Connect in Gemini App, open a New Chat to activate.\n"
+         After clicking Connect in Gemini App, switch to Task mode (not Chat mode) and start a new Task to activate.\n"
     );
     let roots = policy.display_roots();
     println!("Authorized workspace roots ({}):", roots.len());

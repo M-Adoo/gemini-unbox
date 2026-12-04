@@ -82,7 +82,7 @@ Install and configure `gemini-unbox` (https://github.com/M-Adoo/gemini-unbox) on
    - Description: exact output of `gemini-unbox copy-desc`
    - Command: exact absolute binary path printed by `gemini-unbox install`
    - Args: leave completely empty
-5. Remind me to open a New Chat in Gemini Desktop App after clicking Connect, and give me a quick verification prompt.
+5. Remind me to start a new Task in Gemini Desktop App's Task mode (not standard Chat mode) after clicking Connect, and give me a quick verification prompt.
 ```
 
 </details>
@@ -109,9 +109,11 @@ Allowlist-gated local CLI & toolchain dispatcher in the user's real desktop envi
 
 > **Set Up Once, Upgrade Anytime**: Gemini Desktop App Local MCP entries cannot be edited after creation. Keeping `Command` at `~/.local/bin/gemini-unbox` and `Args` empty means future updates (`gemini-unbox update`), environment overrides, and folder/command rules all take effect live without recreating the entry.
 
-### 3. Verify in a New Chat
+### 3. Start a New Task (Use Task Mode, Not Chat Mode)
 
-Open a **New Chat** in Gemini Desktop App and paste:
+> **Important — Use Task Mode**: Local MCP tools in Gemini Desktop App only run in **Task** mode (where the prompt box says *"Describe a task"*), **not** in standard **Chat** mode.
+
+Switch to **Task** mode, start a new task, and paste:
 
 ```text
 Inspect my `gemini-unbox` configuration with `host_allowlist`, then run `git --version` inside one of my project folders via `host_run`.
@@ -144,7 +146,7 @@ Inspect my `gemini-unbox` configuration with `host_allowlist`, then run `git --v
 
 ## Troubleshooting
 
-- **Gemini still uses its built-in sandbox**: Open a **New Chat** after clicking **Connect** (existing chat threads do not load newly connected MCP servers), and verify that **Description** contains the full output of `gemini-unbox copy-desc`.
+- **`gemini-unbox` isn't called or Gemini uses its built-in sandbox**: Make sure you are in **Task** mode (*"Describe a task"*) rather than standard **Chat** mode, start a **new** task session after clicking **Connect**, and verify that **Description** contains the full output of `gemini-unbox copy-desc`.
 - **macOS Gatekeeper blocks a manually downloaded binary**: Use the one-line `install.sh` installer above, or run `xattr -d com.apple.quarantine <binary>` before `chmod +x`.
 - **Upgrading to a new version**: Run `gemini-unbox update` (or turn on **Auto-Update** inside the `◆ Unbox` capsule). By default, `gemini-unbox` checks for new GitHub Releases every 12 hours and notifies you via a coral dot (`●`) on the capsule and a focus-safe toast without modifying your binary.
 
