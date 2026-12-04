@@ -1112,7 +1112,6 @@ fn print_gemini_app_card(
     println!("  Description: {}", RECOMMENDED_DESCRIPTION);
     println!("  Command    : {}{}", bin, clip_note);
     println!("  Args       : {}", args_line);
-    println!("  Sandbox    : Off (if prompted, leave Sandbox off so host tools work)");
     println!("========================================================================");
     println!(
         "Note: Gemini App Local MCP entries cannot be edited after creation (only deleted & recreated).\n\

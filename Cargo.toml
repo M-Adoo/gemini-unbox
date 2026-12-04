@@ -9,6 +9,7 @@ readme = "README.md"
 repository = "https://github.com/M-Adoo/gemini-unbox"
 keywords = ["mcp", "gemini", "ai-agent", "cli", "devtools"]
 categories = ["command-line-utilities", "development-tools"]
+exclude = ["assets/*"]
 
 [dependencies]
 dirs = "6"
