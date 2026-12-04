@@ -223,6 +223,9 @@ fn extract_file_uri_path(raw: &str) -> Option<Result<&str, ()>> {
     if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
         return Some(Ok(&rest[1..]));
     }
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return Some(Ok(rest));
+    }
     if !rest.starts_with('/') && !rest.starts_with('\\') {
         return Some(Err(()));
     }
@@ -302,6 +305,15 @@ fn resolve_existing_or_lexical(path: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
+    fn file_uri_for(p: &Path) -> String {
+        let s = p.display().to_string().replace('\\', "/");
+        if s.starts_with('/') {
+            format!("file://{}", s)
+        } else {
+            format!("file:///{}", s)
+        }
+    }
+
     #[test]
     fn catches_file_uris_response_file_at_syntax_and_toolchain_dirs() {
         let tmp = tempfile::tempdir().unwrap();
@@ -313,24 +325,10 @@ mod tests {
         let repo_b = canonicalize_clean(&repo_b).unwrap();
         let roots = vec![repo_a.clone()];
 
-        let ext_uri = format!(
-            "file://{}",
-            repo_b
-                .join("data.txt")
-                .display()
-                .to_string()
-                .replace('\\', "/")
-        );
+        let ext_uri = file_uri_for(&repo_b.join("data.txt"));
         assert!(find_external_path_arg(std::slice::from_ref(&ext_uri), &repo_a, &roots).is_some());
 
-        let inside_uri = format!(
-            "file://{}",
-            repo_a
-                .join("README.md")
-                .display()
-                .to_string()
-                .replace('\\', "/")
-        );
+        let inside_uri = file_uri_for(&repo_a.join("README.md"));
         assert!(find_external_path_arg(&[inside_uri], &repo_a, &roots).is_none());
 
         let at_arg = format!("@{}", repo_b.join("config.toml").display());
