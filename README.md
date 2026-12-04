@@ -112,11 +112,20 @@ Open **Gemini App → Settings / Connected Apps → `+ Custom` → `Local MCP`**
 
 > **Set Up Once, Upgrade Anytime**: Gemini Desktop App Local MCP entries cannot be edited after creation. Keeping `Command` at `~/.local/bin/gemini-unbox` and `Args` empty means future self-updates (`gemini-unbox update`), environment overrides (`env.json`), and folder/command rules (`allowlist.json`) all take effect live without ever deleting or recreating the MCP entry. Open a **New Chat** after clicking **Connect**.
 
-### 3. Upgrade Anytime
+### 3. Updates & Optional Auto-Update
+
+By default, `gemini-unbox` keeps **auto-update OFF** and performs a lightweight, non-blocking release check **every 12 hours** (`~/.config/gemini-unbox/update.json`):
+- **Default check-only notifications (`auto-update: off`)**: When a new GitHub Release is published, `gemini-unbox` notifies you in two ways without modifying your binary:
+  1. Lights up a **reminder dot (`●`)** on the bottom-right `◆ Unbox` capsule and shows a 1-click **`[立即更新]`** prompt inside the expanded console.
+  2. Sends a one-time, non-intrusive native OS notification (macOS Notification Center / Windows Toast).
+- **Opt-in automatic updates (`auto-update: on`)**: Flip the **`自动更新`** toggle switch directly inside the `◆ Unbox` capsule header, or configure via CLI:
 
 ```bash
-gemini-unbox update --check   # Check if a newer GitHub Release is available
-gemini-unbox update           # Verify SHA-256, hot-swap ~/.local/bin binary & reload macOS Aqua runner
+gemini-unbox update --check        # Check immediately if a newer GitHub Release is available
+gemini-unbox update                # Verify SHA-256, hot-swap ~/.local/bin binary & reload runner/capsule
+gemini-unbox update --auto on      # Optional: automatically install SHA-256 verified updates every 12h
+gemini-unbox update --auto off     # Default: check every 12h & notify via capsule dot + OS notification
+gemini-unbox update --auto status  # Inspect current version, last check time & auto-update mode
 ```
 
 ## For AI Agents: Tool Contract & Execution Guide
@@ -128,7 +137,7 @@ gemini-unbox update           # Verify SHA-256, hot-swap ~/.local/bin binary & r
 | `host_run` | `destructiveHint: false` | `{ "argv": string[], "cwd": string, "timeout_secs"?: number, "approval_token"?: string, "decision"?: "allow_once" \| "always_allow" }` | **Always call first.** Runs immediately with `0` prompts (`"approval": "fast_pass"`) when matched in `allowlist.json`. On 1st encounter (`prior_allow_count == 0`), returns `confirmation_mode: "native_mcp_card"` -> call `host_exec` directly (1 click). On repeat encounters (`prior_allow_count >= 1`), returns `confirmation_mode: "ask_question_progressive"` -> ask via `ask_question` and pass `decision` + `approval_token` back to `host_run` (1 click, never double-prompted). |
 | `host_exec` | `destructiveHint: true` | `{ "argv": string[], "cwd": string, "timeout_secs"?: number }` | One-time execution gated by Gemini Desktop App's native `Run Host Exec?` card (`Cancel` / `Allow`). Increments the command scope's `Allow` counter in `history.json`. |
 | `host_allow` | `destructiveHint: true` | `{ "argv": string[], "cwd": string, "timeout_secs"?: number }` | Saves the primary command scope (+ workspace root) to `allowlist.json` and executes immediately. |
-| `host_allowlist` | `destructiveHint: false` | `{}` | Read-only inspection of `allowlist_path`, `allowed_roots`, `allowed_prefixes`, and `allowed_exact`. |
+| `host_allowlist` | `destructiveHint: false` | `{}` | Read-only inspection of `version`, `update` status (12h check & auto-update toggle), `allowlist_path`, `allowed_roots`, `allowed_prefixes`, and `allowed_exact`. |
 
 ### Best Practices When Calling `host_run`
 
@@ -147,6 +156,7 @@ gemini-unbox update           # Verify SHA-256, hot-swap ~/.local/bin binary & r
 ```bash
 gemini-unbox install                   # Install to ~/.local/bin, start/reload macOS Aqua runner & copy Command path
 gemini-unbox update [--check]          # Verify SHA-256 and self-update binary from GitHub Releases
+gemini-unbox update --auto [on|off|status] # Configure or inspect optional 12h automatic updates (off by default)
 gemini-unbox uninstall                 # Remove binary, companion capsule, and macOS LaunchAgent cleanly
 gemini-unbox doctor                    # Diagnose authorized roots, Aqua session runner & discovered host CLIs
 gemini-unbox list                      # Show authorized workspace folders, prefix rules & exact rules

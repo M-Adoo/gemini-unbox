@@ -65,6 +65,15 @@ mod imp {
 
         // Ensure the non-blocking Aqua companion capsule is running unless hidden by user.
         crate::dialog::spawn_companion_if_enabled();
+        crate::update::maybe_spawn_background_update_check();
+
+        // Periodic Aqua timer thread so 12h update checks run even when MCP/companion are idle.
+        thread::spawn(|| {
+            loop {
+                thread::sleep(Duration::from_secs(30 * 60));
+                crate::update::maybe_spawn_background_update_check();
+            }
+        });
 
         for stream in listener.incoming().flatten() {
             thread::spawn(move || {
@@ -100,6 +109,14 @@ mod imp {
 
         if matches!(req.get("ensure_companion"), Some(JsonValue::Bool(true))) {
             crate::dialog::spawn_companion_if_enabled();
+            let resp = JsonValue::obj(vec![("ok", JsonValue::Bool(true))]);
+            let _ = writeln!(stream, "{}", resp.to_json_string());
+            let _ = stream.flush();
+            return Some(());
+        }
+
+        if matches!(req.get("trigger_update_tick"), Some(JsonValue::Bool(true))) {
+            crate::update::spawn_update_tick_process_now();
             let resp = JsonValue::obj(vec![("ok", JsonValue::Bool(true))]);
             let _ = writeln!(stream, "{}", resp.to_json_string());
             let _ = stream.flush();
@@ -183,6 +200,30 @@ mod imp {
         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
         let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
         let req = JsonValue::obj(vec![("ensure_companion", JsonValue::Bool(true))]);
+        if writeln!(stream, "{}", req.to_json_string()).is_err() || stream.flush().is_err() {
+            return false;
+        }
+        let mut line = String::new();
+        if BufReader::new(stream).read_line(&mut line).is_err() {
+            return false;
+        }
+        json::parse(line.trim())
+            .ok()
+            .and_then(|r| r.get("ok").cloned())
+            == Some(JsonValue::Bool(true))
+    }
+
+    pub fn try_trigger_update_tick_via_daemon() -> bool {
+        let sock = socket_path();
+        if !sock.exists() {
+            return false;
+        }
+        let Ok(mut stream) = UnixStream::connect(&sock) else {
+            return false;
+        };
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let req = JsonValue::obj(vec![("trigger_update_tick", JsonValue::Bool(true))]);
         if writeln!(stream, "{}", req.to_json_string()).is_err() || stream.flush().is_err() {
             return false;
         }

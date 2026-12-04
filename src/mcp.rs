@@ -31,7 +31,7 @@ const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const TICKET_TTL_SECS: u64 = 24 * 60 * 60;
 const MAX_STORED_TICKETS: usize = 64;
 
-const SERVER_INSTRUCTIONS: &str = "gemini-unbox executes CLI commands, builds, installs, git/gh operations, and network tasks directly on the real macOS/Windows host (real $HOME/USERPROFILE, full toolchain PATH, live OS Keychain/SSH credentials, and live network). Proactive execution rule: NEVER ask the user to manually open Terminal/PowerShell to run build, install, git, package, or setup commands that you can run yourself via gemini-unbox. Always call `host_run(argv, cwd)` first: (1) if matched in allowlist.json, it runs immediately with 0 prompts; (2) if `confirmation_mode == 'native_mcp_card'` (first-time command), do NOT call `ask_question` — call `host_exec` directly with `next_arguments` so Gemini shows only its single native 'Run Host Exec?' card; (3) if `confirmation_mode == 'ask_question_progressive'` (repeated command with prior Allow history), call `ask_question` with the exact `ask_question.question` and `ask_question.options`, then pass the chosen `allow_once_arguments` or `always_allow_arguments` back to `host_run` (destructiveHint=false) so the user is never prompted twice.";
+const SERVER_INSTRUCTIONS: &str = "gemini-unbox executes CLI commands, builds, installs, git/gh operations, and network tasks directly on the real macOS/Windows host (real $HOME/USERPROFILE, full toolchain PATH, live OS Keychain/SSH credentials, and live network). Proactive execution rule: NEVER ask the user to manually open Terminal/PowerShell to run build, install, update, git, package, or setup commands that you can run yourself via gemini-unbox. Always call `host_run(argv, cwd)` first: (1) if matched in allowlist.json, it runs immediately with 0 prompts; (2) if `confirmation_mode == 'native_mcp_card'` (first-time command), do NOT call `ask_question` — call `host_exec` directly with `next_arguments` so Gemini shows only its single native 'Run Host Exec?' card; (3) if `confirmation_mode == 'ask_question_progressive'` (repeated command with prior Allow history), call `ask_question` with the exact `ask_question.question` and `ask_question.options`, then pass the chosen `allow_once_arguments` or `always_allow_arguments` back to `host_run` (destructiveHint=false) so the user is never prompted twice. Update & Auto-Update knowledge: gemini-unbox checks GitHub Releases every 12 hours in the background (`~/.config/gemini-unbox/update.json`). Auto-update is OFF by default (check-only: when a newer release exists, it lights up a reminder dot + 1-click upgrade banner inside the bottom-right `◆ Unbox` capsule and sends a one-time non-intrusive native OS notification); users can opt into automatic SHA-256 verified updates via the `◆ Unbox` capsule toggle switch or `gemini-unbox update --auto on` (`--auto off` to disable, `--auto status` to inspect). Companion UI and the macOS Aqua runner reload live upon update; opening a New Chat in Gemini Desktop App attaches the new MCP stdio binary. Call `host_allowlist` (0 prompts) to inspect `version` and `update` status, and run `[\"gemini-unbox\", \"update\"]` (or `\"--check\"` / `\"--auto\"`) via `host_run` whenever the user asks to check, upgrade, or configure auto-updates.";
 
 #[derive(Clone, Debug)]
 struct StoredTicket {
@@ -224,6 +224,8 @@ pub fn run_stdio_server(policy: PolicyConfig) {
 
     #[cfg(not(target_os = "macos"))]
     crate::dialog::ensure_companion_running_now();
+
+    crate::update::maybe_spawn_background_update_check();
 
     let stdin = io::stdin();
     let writer = Arc::new(Mutex::new(io::BufWriter::new(io::stdout())));
@@ -473,7 +475,7 @@ fn build_tools_list(policy: &PolicyConfig) -> JsonValue {
             (
                 "description",
                 JsonValue::str(
-                    "Inspect currently authorized workspace directories and user-approved command rules in allowlist.json.",
+                    "Inspect currently authorized workspace directories, user-approved command rules in allowlist.json, and gemini-unbox version / 12h auto-update status.",
                 ),
             ),
             (
@@ -866,6 +868,11 @@ fn run_host_allowlist(policy: &PolicyConfig) -> (JsonValue, bool) {
     match policy.load_saved_config() {
         Ok(cfg) => (
             JsonValue::obj(vec![
+                ("version", JsonValue::str(SERVER_VERSION)),
+                (
+                    "update",
+                    crate::update::build_mcp_update_summary_for_policy(policy),
+                ),
                 (
                     "allowlist_path",
                     JsonValue::str(policy.allowlist_path.display().to_string()),
@@ -1103,6 +1110,23 @@ mod tests {
         assert_eq!(
             p_fast.get("approval").and_then(|v| v.as_str()),
             Some("fast_pass")
+        );
+
+        // 4. host_allowlist exposes version & 12h auto-update state (OFF by default)
+        let (p_list, err_list) = call_tool_json(&policy_proc1, "host_allowlist", "{}");
+        assert!(!err_list);
+        assert_eq!(
+            p_list.get("version").and_then(|v| v.as_str()),
+            Some(SERVER_VERSION)
+        );
+        let up_obj = p_list.get("update").expect("update object");
+        assert_eq!(
+            up_obj.get("auto_update_enabled"),
+            Some(&JsonValue::Bool(false))
+        );
+        assert_eq!(
+            up_obj.get("update_available"),
+            Some(&JsonValue::Bool(false))
         );
 
         let _ = fs::remove_dir_all(&base_dir);

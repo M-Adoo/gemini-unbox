@@ -8,6 +8,7 @@ mod mcp;
 mod policy;
 mod runner;
 mod sha256;
+mod toast;
 mod update;
 
 use env_bridge::{EnvBridge, default_env_bridge_path, mask_secret};
@@ -20,9 +21,9 @@ use std::env;
 use std::fs;
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
-use update::UpdateOptions;
+use update::{AutoUpdateCmd, PreviewMode, UpdateOptions};
 
-const RECOMMENDED_DESCRIPTION: &str = "Execute CLI commands, builds, installs, git/gh ops, and network tasks directly on the real host (full PATH, Keychain & SSH) instead of the sandbox or asking the user to run commands in Terminal. Call host_run(argv, cwd) first: if allowlisted it runs with 0 prompts; if native_mcp_card, call host_exec directly (no ask_question); if ask_question_progressive, ask via ask_question then resume host_run.";
+const RECOMMENDED_DESCRIPTION: &str = "Execute CLI commands, builds, installs, git/gh ops, and network tasks directly on the real host (full PATH, Keychain & SSH) instead of the sandbox or asking the user to run commands in Terminal. Call host_run(argv, cwd) first: if allowlisted it runs with 0 prompts; if native_mcp_card, call host_exec directly (no ask_question); if ask_question_progressive, ask via ask_question then resume host_run. Check host_allowlist for version & auto-update status.";
 
 enum RootAction {
     List,
@@ -51,9 +52,17 @@ enum EnvAction {
 }
 
 enum Subcommand {
-    RunServer { force_stdio: bool },
+    RunServer {
+        force_stdio: bool,
+    },
     RunnerDaemon,
     Companion,
+    UpdateTick,
+    ToastNotify {
+        title: String,
+        body: String,
+        action_update: bool,
+    },
     Install,
     Update(UpdateOptions),
     Uninstall,
@@ -61,7 +70,10 @@ enum Subcommand {
     CopyDesc,
     Doctor,
     List,
-    Allow { tokens: Vec<String>, exact: bool },
+    Allow {
+        tokens: Vec<String>,
+        exact: bool,
+    },
     Revoke(Vec<String>),
     Root(RootAction),
     Ui(UiCmd),
@@ -108,6 +120,16 @@ fn main() {
                 eprintln!("Companion UI error: {}", e);
                 std::process::exit(1);
             }
+        }
+        Subcommand::UpdateTick => {
+            let _ = update::run_background_update_tick();
+        }
+        Subcommand::ToastNotify {
+            title,
+            body,
+            action_update,
+        } => {
+            let _ = toast::run_toast_process(&title, &body, action_update);
         }
         Subcommand::Install => {
             if let Err(e) = cmd_install(&policy, &cli_roots) {
@@ -243,6 +265,26 @@ fn parse_cli(args: &[String]) -> Result<(Vec<PathBuf>, Option<PathBuf>, Subcomma
             }
             "--companion" | "--prompt-dialog" => {
                 return Ok((roots, allowlist_path, Subcommand::Companion));
+            }
+            "--update-tick" => {
+                return Ok((roots, allowlist_path, Subcommand::UpdateTick));
+            }
+            "--toast-notify" => {
+                let title = args
+                    .get(i + 1)
+                    .cloned()
+                    .unwrap_or_else(|| "gemini-unbox".to_string());
+                let body = args.get(i + 2).cloned().unwrap_or_default();
+                let action_update = args[i + 3..].iter().any(|a| a == "--action-update");
+                return Ok((
+                    roots,
+                    allowlist_path,
+                    Subcommand::ToastNotify {
+                        title,
+                        body,
+                        action_update,
+                    },
+                ));
             }
             "--root" => {
                 let val = args
@@ -383,6 +425,18 @@ fn parse_cli(args: &[String]) -> Result<(Vec<PathBuf>, Option<PathBuf>, Subcomma
     Ok((roots, allowlist_path, Subcommand::RunServer { force_stdio }))
 }
 
+fn parse_auto_update_mode(raw: &str) -> Result<AutoUpdateCmd, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on" | "enable" | "enabled" | "true" | "1" => Ok(AutoUpdateCmd::Enable),
+        "off" | "disable" | "disabled" | "false" | "0" => Ok(AutoUpdateCmd::Disable),
+        "status" => Ok(AutoUpdateCmd::Status),
+        other => Err(format!(
+            "invalid '--auto' mode '{}' (expected: on, off, or status)",
+            other
+        )),
+    }
+}
+
 fn parse_update_args(tail: &[String]) -> Result<UpdateOptions, String> {
     let mut opts = UpdateOptions::default();
     let mut i = 0;
@@ -394,6 +448,67 @@ fn parse_update_args(tail: &[String]) -> Result<UpdateOptions, String> {
             }
             "--force" | "-f" => {
                 opts.force = true;
+                i += 1;
+            }
+            "--from-ui" => {
+                opts.from_ui = true;
+                i += 1;
+            }
+            "--status" => {
+                opts.auto_cmd = Some(AutoUpdateCmd::Status);
+                i += 1;
+            }
+            "--preview" => {
+                let next = tail.get(i + 1).map(|s| s.as_str()).unwrap_or("");
+                match next.to_ascii_lowercase().as_str() {
+                    "off" | "clear" | "reset" => {
+                        opts.preview = Some(PreviewMode::Clear);
+                        i += 2;
+                    }
+                    "on" | "show" => {
+                        opts.preview = Some(PreviewMode::Show);
+                        i += 2;
+                    }
+                    _ => {
+                        opts.preview = Some(PreviewMode::Show);
+                        i += 1;
+                    }
+                }
+            }
+            arg if arg.starts_with("--preview=") => {
+                let mode = match arg["--preview=".len()..]
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "off" | "clear" | "reset" => PreviewMode::Clear,
+                    "on" | "show" => PreviewMode::Show,
+                    other => {
+                        return Err(format!(
+                            "invalid '--preview' mode '{}' (expected: on or off)",
+                            other
+                        ));
+                    }
+                };
+                opts.preview = Some(mode);
+                i += 1;
+            }
+            "--no-notify" | "--no-dialog" => {
+                opts.no_notify = true;
+                i += 1;
+            }
+            "--auto" => {
+                let val = tail.get(i + 1).map(|s| s.as_str()).unwrap_or("status");
+                if val.starts_with('-') {
+                    opts.auto_cmd = Some(AutoUpdateCmd::Status);
+                    i += 1;
+                } else {
+                    opts.auto_cmd = Some(parse_auto_update_mode(val)?);
+                    i += 2;
+                }
+            }
+            arg if arg.starts_with("--auto=") => {
+                opts.auto_cmd = Some(parse_auto_update_mode(&arg["--auto=".len()..])?);
                 i += 1;
             }
             "--tag" | "--target-version" => {
@@ -417,7 +532,7 @@ fn parse_update_args(tail: &[String]) -> Result<UpdateOptions, String> {
             }
             other => {
                 return Err(format!(
-                    "unexpected option '{}' (usage: gemini-unbox update [--check] [--force] [--tag <vX.Y.Z>])",
+                    "unexpected option '{}' (usage: gemini-unbox update [--check] [--auto on|off|status] [--force] [--tag <vX.Y.Z>])",
                     other
                 ));
             }
@@ -808,7 +923,7 @@ fn print_interactive_welcome(policy: &PolicyConfig, cli_roots: &[PathBuf]) {
         "  gemini-unbox install            Install to ~/.local/bin, start Aqua runner & copy Command"
     );
     println!(
-        "  gemini-unbox update [--check]   Verify SHA-256 and self-update from GitHub Releases"
+        "  gemini-unbox update [--check]   Verify SHA-256 & self-update (or --auto on|off|status)"
     );
     println!("  gemini-unbox root add ~/Work    Authorize a workspace folder dynamically");
     println!("  gemini-unbox env set K V        Configure proxy or custom CLI env (--for <prog>)");
@@ -935,6 +1050,22 @@ fn cmd_doctor(policy: &PolicyConfig) {
         ui_st.bottom_offset
     );
 
+    let up_st = update::load_update_state();
+    let auto_mode = if update::effective_auto_update_enabled(&up_st) {
+        "ON (12h background SHA-256 auto-install)"
+    } else if up_st.check_enabled && !update::is_env_check_disabled() {
+        "OFF (default — 12h check + capsule dot & OS notification)"
+    } else {
+        "disabled"
+    };
+    match up_st.available_upgrade(env!("CARGO_PKG_VERSION")) {
+        Some(upg) => println!(
+            "Auto-Update   : {} [update available: v{}!]",
+            auto_mode, upg
+        ),
+        None => println!("Auto-Update   : {}", auto_mode),
+    }
+
     println!("\nAuthorized workspace roots:");
     let eff = policy.effective_roots();
     if eff.is_empty() {
@@ -1019,7 +1150,7 @@ fn print_help() {
          USAGE:\n  \
            gemini-unbox [--root <DIR>...] [--allowlist <FILE>]          (MCP stdio server mode)\n  \
            gemini-unbox install [--root <DIR>...]                       (Self-install, start Aqua runner & copy Command)\n  \
-           gemini-unbox update [--check] [--force] [--tag <vX.Y.Z>]     (Verify SHA-256 & self-update from GitHub Releases)\n  \
+           gemini-unbox update [--check] [--auto on|off|status]         (Verify SHA-256 & self-update, or configure 12h auto-update)\n  \
            gemini-unbox uninstall                                       (Remove binary and macOS LaunchAgent)\n  \
            gemini-unbox root [list | add <DIR> | remove <DIR>]          (Manage workspace folders dynamically)\n  \
            gemini-unbox allow [--exact] <program> [args...]             (Add a prefix or exact command rule)\n  \
@@ -1074,6 +1205,25 @@ mod tests {
             }
             _ => panic!("expected Subcommand::Update"),
         }
+
+        let (_, _, cmd_auto) = parse_cli(&vec_s(&["update", "--auto", "on"])).unwrap();
+        match cmd_auto {
+            Subcommand::Update(opts) => {
+                assert_eq!(opts.auto_cmd, Some(AutoUpdateCmd::Enable));
+            }
+            _ => panic!("expected Subcommand::Update"),
+        }
+
+        let (_, _, cmd_auto_off) = parse_cli(&vec_s(&["update", "--auto=off"])).unwrap();
+        match cmd_auto_off {
+            Subcommand::Update(opts) => {
+                assert_eq!(opts.auto_cmd, Some(AutoUpdateCmd::Disable));
+            }
+            _ => panic!("expected Subcommand::Update"),
+        }
+
+        let (_, _, cmd_tick) = parse_cli(&vec_s(&["--update-tick"])).unwrap();
+        assert!(matches!(cmd_tick, Subcommand::UpdateTick));
 
         let (_, _, cmd3) = parse_cli(&vec_s(&["ui", "show"])).unwrap();
         assert!(matches!(cmd3, Subcommand::Ui(UiCmd::Show)));
