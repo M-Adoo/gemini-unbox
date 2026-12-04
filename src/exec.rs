@@ -1,9 +1,13 @@
-//! Direct argv process execution (no shell) with macOS `Aqua` GUI session delegation,
-//! cross-platform PATH discovery, custom environment overrides (`env.json`),
-//! timeout enforcement, and bounded output capture.
+//! Layer 2: Direct `argv` OS process execution (no shell), cross-platform toolchain `PATH`
+//! discovery, `env.json` variable injection, process-group timeout termination, bounded output
+//! capture, and macOS launchd session inspection.
+//!
+//! Depends only on `L0` (`paths`) and `L1` (`policy`, `env_bridge`) — zero upward dependencies
+//! on `runner` or `ui`.
 
 use crate::env_bridge::{EnvBridge, default_env_bridge_path};
-use crate::policy::{is_path_qualified, user_home_dir};
+use crate::paths::{raw_paths_equal, user_home_dir};
+use crate::policy::is_path_qualified;
 use std::env;
 use std::ffi::OsString;
 use std::io::Read;
@@ -18,7 +22,7 @@ const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 
 const SHELL_OPERATOR_TOKENS: &[&str] = &["|", "||", "&&", ";", ">", ">>", "<", "2>", "&>"];
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ExecResult {
     pub exit_code: Option<i32>,
     pub timed_out: bool,
@@ -29,22 +33,93 @@ pub struct ExecResult {
     pub shell_syntax_hint: Option<String>,
 }
 
-pub fn run_command(
-    argv: &[String],
-    cwd: &Path,
-    timeout_secs: Option<u64>,
-) -> Result<ExecResult, String> {
-    #[cfg(target_os = "macos")]
-    {
-        // Delegate execution to the user's `Aqua` GUI session LaunchAgent when available so
-        // macOS Keychain (`gh`, `glab`, git credential helpers, cloud CLIs) works live in
-        // real time without static token snapshots.
-        if let Some(res) = crate::runner::try_exec_via_daemon(argv, cwd, timeout_secs) {
-            return res;
+pub struct BoundedSpawnOutput {
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub stdout: String,
+    pub stderr: String,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct ActiveExecRecord {
+    pid: u32,
+    label: String,
+    started_secs: u64,
+}
+
+pub fn active_exec_path() -> PathBuf {
+    crate::paths::config_dir().join("active_exec.json")
+}
+
+/// Read any currently executing host command label (auto-expiring stale records >180s).
+pub fn current_active_command_label() -> Option<String> {
+    let path = active_exec_path();
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let rec: ActiveExecRecord = serde_json::from_str(&raw).ok()?;
+    let now = crate::fs_store::now_unix_secs();
+    if now.saturating_sub(rec.started_secs) > 180 {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    Some(rec.label)
+}
+
+struct ActiveExecGuard {
+    #[cfg(not(test))]
+    pid: u32,
+}
+
+impl ActiveExecGuard {
+    fn start(argv: &[String]) -> Self {
+        #[cfg(not(test))]
+        {
+            let pid = std::process::id();
+            let prog = argv
+                .first()
+                .and_then(|s| s.rsplit(['/', '\\']).next())
+                .unwrap_or("exec");
+            let raw_label = match argv.get(1) {
+                Some(sub) if !sub.starts_with('-') => format!("{} {}…", prog, sub),
+                _ => format!("{}…", prog),
+            };
+            let label = crate::paths::truncate_end(&raw_label, 18);
+            let rec = ActiveExecRecord {
+                pid,
+                label,
+                started_secs: crate::fs_store::now_unix_secs(),
+            };
+            let path = active_exec_path();
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(json) = serde_json::to_string(&rec) {
+                let _ = std::fs::write(&path, json);
+            }
+            Self { pid }
+        }
+        #[cfg(test)]
+        {
+            let _ = argv;
+            Self {}
         }
     }
+}
 
-    run_command_direct(argv, cwd, timeout_secs)
+impl Drop for ActiveExecGuard {
+    fn drop(&mut self) {
+        #[cfg(not(test))]
+        {
+            let path = active_exec_path();
+            if let Ok(raw) = std::fs::read_to_string(&path)
+                && let Ok(rec) = serde_json::from_str::<ActiveExecRecord>(&raw)
+                && rec.pid == self.pid
+            {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
 }
 
 pub fn run_command_direct(
@@ -52,27 +127,90 @@ pub fn run_command_direct(
     cwd: &Path,
     timeout_secs: Option<u64>,
 ) -> Result<ExecResult, String> {
+    let _active_guard = ActiveExecGuard::start(argv);
     let timeout = Duration::from_secs(
         timeout_secs
             .unwrap_or(DEFAULT_TIMEOUT_SECS)
             .clamp(1, MAX_TIMEOUT_SECS),
     );
 
+    let out = spawn_and_capture_bounded(
+        &argv[0],
+        &argv[1..],
+        cwd,
+        timeout,
+        MAX_OUTPUT_BYTES,
+        MAX_OUTPUT_BYTES,
+        false,
+    )?;
+
+    let shell_syntax_hint = if argv
+        .iter()
+        .skip(1)
+        .any(|a| SHELL_OPERATOR_TOKENS.contains(&a.as_str()))
+    {
+        Some(
+            "Note: gemini-unbox executes argv directly without a shell, so operators like |, &&, or > were passed as literal arguments. Split pipelines into separate tool calls or use native CLI flags.".to_string(),
+        )
+    } else {
+        None
+    };
+
+    Ok(ExecResult {
+        exit_code: out.exit_code,
+        timed_out: out.timed_out,
+        stdout: out.stdout,
+        stderr: out.stderr,
+        stdout_truncated: out.stdout_truncated,
+        stderr_truncated: out.stderr_truncated,
+        shell_syntax_hint,
+    })
+}
+
+/// Shared direct process runner with host `PATH`/`env.json` injection, process-group timeout
+/// cleanup, and bounded stdout/stderr capture.
+pub fn spawn_and_capture_bounded<S: AsRef<str>>(
+    program: &str,
+    args: &[S],
+    cwd: &Path,
+    timeout: Duration,
+    stdout_limit: usize,
+    stderr_limit: usize,
+    hide_window_on_windows: bool,
+) -> Result<BoundedSpawnOutput, String> {
     let host_path = build_host_path();
-    let program_path = resolve_executable(&argv[0], &host_path);
+    let program_path = resolve_executable(program, &host_path);
 
     let mut cmd = Command::new(&program_path);
-    cmd.args(&argv[1..])
-        .current_dir(cwd)
+    for a in args {
+        cmd.arg(a.as_ref());
+    }
+    cmd.current_dir(cwd)
         .env("PATH", &host_path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Isolate child into its own process group so timeouts terminate grandchild pipe holders too.
+        cmd.process_group(0);
+    }
+
+    #[cfg(windows)]
+    if hide_window_on_windows {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    #[cfg(not(windows))]
+    let _ = hide_window_on_windows;
+
     #[cfg(target_os = "macos")]
     let mut has_ssh_sock = env::var_os("SSH_AUTH_SOCK").is_some_and(|v| !v.is_empty());
     if let Ok(bridge) = EnvBridge::load(&default_env_bridge_path()) {
-        for (k, v) in bridge.env_for_program(&argv[0]) {
+        for (k, v) in bridge.env_for_program(program) {
             #[cfg(target_os = "macos")]
             if k == "SSH_AUTH_SOCK" && !v.is_empty() {
                 has_ssh_sock = true;
@@ -96,15 +234,15 @@ pub fn run_command_direct(
     let mut child = cmd.spawn().map_err(|e| {
         format!(
             "failed to spawn '{}': {}. Make sure '{}' is installed on the host PATH.",
-            argv[0], e, argv[0]
+            program, e, program
         )
     })?;
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
-    let stdout_handle = thread::spawn(move || read_bounded(stdout_pipe, MAX_OUTPUT_BYTES));
-    let stderr_handle = thread::spawn(move || read_bounded(stderr_pipe, MAX_OUTPUT_BYTES));
+    let stdout_handle = thread::spawn(move || read_bounded(stdout_pipe, stdout_limit));
+    let stderr_handle = thread::spawn(move || read_bounded(stderr_pipe, stderr_limit));
 
     let start = Instant::now();
     let mut timed_out = false;
@@ -114,45 +252,43 @@ pub fn run_command_direct(
             Ok(None) => {
                 if start.elapsed() >= timeout {
                     timed_out = true;
-                    let _ = child.kill();
+                    kill_child_tree(&mut child);
                     let _ = child.wait();
                     break None;
                 }
                 thread::sleep(Duration::from_millis(20));
             }
             Err(e) => {
-                let _ = child.kill();
-                return Err(format!("failed while waiting for '{}': {}", argv[0], e));
+                kill_child_tree(&mut child);
+                return Err(format!("failed while waiting for '{}': {}", program, e));
             }
         }
     };
 
     let (stdout_bytes, stdout_truncated) = stdout_handle.join().unwrap_or_default();
     let (stderr_bytes, stderr_truncated) = stderr_handle.join().unwrap_or_default();
-    let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
-    let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
 
-    let shell_syntax_hint = if argv
-        .iter()
-        .skip(1)
-        .any(|a| SHELL_OPERATOR_TOKENS.contains(&a.as_str()))
-    {
-        Some(
-            "Note: gemini-unbox executes argv directly without a shell, so operators like |, &&, or > were passed as literal arguments. Split pipelines into separate tool calls or use native CLI flags.".to_string(),
-        )
-    } else {
-        None
-    };
-
-    Ok(ExecResult {
+    Ok(BoundedSpawnOutput {
         exit_code,
         timed_out,
-        stdout,
-        stderr,
+        stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
         stdout_truncated,
         stderr_truncated,
-        shell_syntax_hint,
     })
+}
+
+fn kill_child_tree(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as libc::pid_t;
+        if pid > 0 {
+            unsafe {
+                let _ = libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
 }
 
 fn read_bounded<R: Read>(pipe: Option<R>, limit: usize) -> (Vec<u8>, bool) {
@@ -189,14 +325,14 @@ pub fn build_host_path() -> OsString {
     let home = user_home_dir();
 
     for candidate in extra_toolchain_dirs(&home) {
-        if candidate.is_dir() && !dirs.iter().any(|d| paths_equal(d, &candidate)) {
+        if candidate.is_dir() && !dirs.iter().any(|d| raw_paths_equal(d, &candidate)) {
             dirs.push(candidate);
         }
     }
 
     if let Some(existing) = env::var_os("PATH") {
         for part in env::split_paths(&existing) {
-            if !part.as_os_str().is_empty() && !dirs.iter().any(|d| paths_equal(d, &part)) {
+            if !part.as_os_str().is_empty() && !dirs.iter().any(|d| raw_paths_equal(d, &part)) {
                 dirs.push(part);
             }
         }
@@ -210,8 +346,7 @@ pub fn build_host_path() -> OsString {
     env::join_paths(&dirs).unwrap_or_else(|_| env::var_os("PATH").unwrap_or_default())
 }
 
-/// Resolve a bare program name across `host_path` (supporting Windows `.exe`/`.cmd`/`.bat`)
-/// so child execution always honors the enriched host toolchain PATH on both macOS and Windows.
+/// Resolve a bare program name across `host_path` (supporting Windows `.exe`/`.cmd`/`.bat`).
 pub fn resolve_executable(prog: &str, host_path: &OsString) -> PathBuf {
     if is_path_qualified(prog) {
         return PathBuf::from(prog);
@@ -262,17 +397,24 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-fn paths_equal(a: &Path, b: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        a.as_os_str()
-            .to_string_lossy()
-            .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
-    }
-    #[cfg(not(windows))]
-    {
-        a == b
-    }
+/// Single shared query for the current macOS `launchctl managername` (`"Aqua"`, `"Background"`, etc.).
+#[cfg(target_os = "macos")]
+pub fn macos_session_name() -> String {
+    Command::new("/bin/launchctl")
+        .arg("managername")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+#[cfg(target_os = "macos")]
+pub fn is_macos_aqua_session() -> bool {
+    macos_session_name() == "Aqua"
 }
 
 #[cfg(target_os = "macos")]

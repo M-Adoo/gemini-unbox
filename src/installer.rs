@@ -1,31 +1,17 @@
-//! Cross-platform atomic binary installation & Windows running-image hot-swap helpers.
+//! Layer 2: Cross-platform atomic binary installation, SemVer helpers,
+//! and Windows running-image hot-swap.
+//!
+//! Depends only on `L0` (`crate::paths`).
 
-use crate::policy::{clean_canonical_path, user_home_dir};
+use crate::paths::{canonicalize_clean, default_install_dir, installed_binary_name, paths_equal};
+use semver::Version;
 use std::cmp::Ordering;
-use std::env;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
-
-pub fn default_install_dir() -> (PathBuf, bool) {
-    if let Some(custom) = env::var_os("GEMINI_UNBOX_INSTALL_DIR").filter(|s| !s.is_empty()) {
-        (PathBuf::from(custom), true)
-    } else {
-        (user_home_dir().join(".local").join("bin"), false)
-    }
-}
-
-pub fn installed_binary_name() -> &'static str {
-    #[cfg(windows)]
-    {
-        "gemini-unbox.exe"
-    }
-    #[cfg(not(windows))]
-    {
-        "gemini-unbox"
-    }
-}
+use tempfile::Builder;
 
 /// Best-effort cleanup of unlocked `gemini-unbox.old*.exe` files left behind by a previous
 /// Windows live hot-swap while an older MCP server or CLI process was still running.
@@ -49,15 +35,13 @@ pub fn cleanup_stale_old_binaries(install_dir: &Path) {
     }
 }
 
-pub fn same_file_path(a: &Path, b: &Path) -> bool {
-    match (fs::canonicalize(a), fs::canonicalize(b)) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => a == b,
-    }
+pub fn cleanup_default_install_dir() {
+    let (install_dir, _) = default_install_dir();
+    cleanup_stale_old_binaries(&install_dir);
 }
 
-/// Atomically installs `src` to `dest`, safely handling live running executables on both
-/// macOS (POSIX rename) and Windows (rename active image to `.old.exe` before placing new image).
+/// Atomically installs `src` to `dest` using a unique sibling `tempfile`, safely handling live
+/// running executables on both macOS (POSIX rename) and Windows (`.old.exe` hot-swap).
 pub fn install_binary_atomically(src: &Path, dest: &Path) -> Result<PathBuf, String> {
     let install_dir = dest
         .parent()
@@ -73,14 +57,26 @@ pub fn install_binary_atomically(src: &Path, dest: &Path) -> Result<PathBuf, Str
 
     cleanup_stale_old_binaries(install_dir);
 
-    if !same_file_path(src, dest) {
+    if !paths_equal(src, dest) {
         let bin_name = dest
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(installed_binary_name());
-        let tmp_dest = install_dir.join(format!("{}.tmp.{}", bin_name, std::process::id()));
 
-        fs::copy(src, &tmp_dest).map_err(|e| {
+        let mut src_file = fs::File::open(src)
+            .map_err(|e| format!("failed to open source binary '{}': {}", src.display(), e))?;
+        let mut staged = Builder::new()
+            .prefix(&format!(".{}.stage.", bin_name))
+            .tempfile_in(install_dir)
+            .map_err(|e| {
+                format!(
+                    "failed to create staging file in '{}': {}",
+                    install_dir.display(),
+                    e
+                )
+            })?;
+
+        io::copy(&mut src_file, staged.as_file_mut()).map_err(|e| {
             format!(
                 "failed to copy binary from '{}' to '{}': {}",
                 src.display(),
@@ -92,11 +88,14 @@ pub fn install_binary_atomically(src: &Path, dest: &Path) -> Result<PathBuf, Str
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp_dest, fs::Permissions::from_mode(0o755));
+            let _ = staged
+                .as_file()
+                .set_permissions(fs::Permissions::from_mode(0o755));
         }
 
         #[cfg(windows)]
         {
+            let tmp_path = staged.into_temp_path();
             if dest.exists() {
                 let primary_old = install_dir.join("gemini-unbox.old.exe");
                 let _ = fs::remove_file(&primary_old);
@@ -107,7 +106,6 @@ pub fn install_binary_atomically(src: &Path, dest: &Path) -> Result<PathBuf, Str
                 };
 
                 fs::rename(dest, &backup_dest).map_err(|e| {
-                    let _ = fs::remove_file(&tmp_dest);
                     format!(
                         "failed to move existing binary '{}' aside: {}",
                         dest.display(),
@@ -115,37 +113,36 @@ pub fn install_binary_atomically(src: &Path, dest: &Path) -> Result<PathBuf, Str
                     )
                 })?;
 
-                if let Err(e) = fs::rename(&tmp_dest, dest) {
+                if let Err(err) = tmp_path.persist(dest) {
                     let _ = fs::rename(&backup_dest, dest);
-                    let _ = fs::remove_file(&tmp_dest);
                     return Err(format!(
                         "failed to finalize installed binary '{}': {}",
                         dest.display(),
-                        e
+                        err.error
                     ));
                 }
 
                 let _ = fs::remove_file(&backup_dest);
-            } else if let Err(e) = fs::rename(&tmp_dest, dest) {
-                let _ = fs::remove_file(&tmp_dest);
-                return Err(format!(
-                    "failed to finalize installed binary '{}': {}",
-                    dest.display(),
-                    e
-                ));
+            } else {
+                tmp_path.persist(dest).map_err(|err| {
+                    format!(
+                        "failed to finalize installed binary '{}': {}",
+                        dest.display(),
+                        err.error
+                    )
+                })?;
             }
         }
 
         #[cfg(not(windows))]
         {
-            if let Err(e) = fs::rename(&tmp_dest, dest) {
-                let _ = fs::remove_file(&tmp_dest);
-                return Err(format!(
+            staged.persist(dest).map_err(|err| {
+                format!(
                     "failed to finalize installed binary '{}': {}",
                     dest.display(),
-                    e
-                ));
-            }
+                    err.error
+                )
+            })?;
         }
     }
 
@@ -159,66 +156,21 @@ pub fn install_binary_atomically(src: &Path, dest: &Path) -> Result<PathBuf, Str
             .status();
     }
 
-    Ok(fs::canonicalize(dest)
-        .map(clean_canonical_path)
-        .unwrap_or_else(|_| dest.to_path_buf()))
+    Ok(canonicalize_clean(dest).unwrap_or_else(|_| dest.to_path_buf()))
 }
 
-#[allow(dead_code)]
-#[derive(Debug, PartialEq, Eq)]
-struct SemVer<'a> {
-    major: u64,
-    minor: u64,
-    patch: u64,
-    pre: Option<&'a str>,
-}
-
-#[allow(dead_code)]
 pub fn strip_v_prefix(tag: &str) -> &str {
     tag.strip_prefix('v')
         .or_else(|| tag.strip_prefix('V'))
         .unwrap_or(tag)
 }
 
-#[allow(dead_code)]
-pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64, Option<&str>)> {
-    let s = strip_v_prefix(raw.trim());
-    let without_build = s.split('+').next().unwrap_or(s);
-    let (core, pre) = match without_build.split_once('-') {
-        Some((c, p)) if !p.is_empty() => (c, Some(p)),
-        Some(_) => return None,
-        None => (without_build, None),
-    };
-    let mut nums = core.split('.');
-    let major = nums.next()?.parse::<u64>().ok()?;
-    let minor = nums.next()?.parse::<u64>().ok()?;
-    let patch = nums.next()?.parse::<u64>().ok()?;
-    if nums.next().is_some() {
-        return None;
-    }
-    let sv = SemVer {
-        major,
-        minor,
-        patch,
-        pre,
-    };
-    Some((sv.major, sv.minor, sv.patch, sv.pre))
+pub fn parse_semver(raw: &str) -> Option<Version> {
+    Version::parse(strip_v_prefix(raw.trim())).ok()
 }
 
-#[allow(dead_code)]
 pub fn compare_versions(a: &str, b: &str) -> Option<Ordering> {
-    let (ma, na, pa, prea) = parse_semver(a)?;
-    let (mb, nb, pb, preb) = parse_semver(b)?;
-    let core_cmp = (ma, na, pa).cmp(&(mb, nb, pb));
-    if core_cmp != Ordering::Equal {
-        return Some(core_cmp);
-    }
-    Some(match (prea, preb) {
-        (None, None) => Ordering::Equal,
-        (None, Some(_)) => Ordering::Greater,
-        (Some(_), None) => Ordering::Less,
-        (Some(xa), Some(xb)) => xa.cmp(xb),
-    })
+    Some(parse_semver(a)?.cmp(&parse_semver(b)?))
 }
 
 #[cfg(test)]
@@ -234,14 +186,17 @@ mod tests {
             compare_versions("0.2.0-rc.1", "0.2.0"),
             Some(Ordering::Less)
         );
+        assert_eq!(
+            compare_versions("0.2.0-alpha.10", "0.2.0-alpha.2"),
+            Some(Ordering::Greater)
+        );
     }
 
     #[test]
     fn atomic_install_overwrites_existing_binary_cleanly() {
-        let base = env::temp_dir().join(format!("gemini_unbox_atomic_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        let src_dir = base.join("src");
-        let dst_dir = base.join("bin");
+        let base = tempfile::tempdir().unwrap();
+        let src_dir = base.path().join("src");
+        let dst_dir = base.path().join("bin");
         fs::create_dir_all(&src_dir).unwrap();
         fs::create_dir_all(&dst_dir).unwrap();
 
@@ -253,7 +208,5 @@ mod tests {
         install_binary_atomically(&src_bin, &dst_bin).unwrap();
         assert_eq!(fs::read(&dst_bin).unwrap(), b"new-version-bytes");
         assert!(!dst_dir.join("gemini-unbox.old.exe").exists());
-
-        let _ = fs::remove_dir_all(&base);
     }
 }

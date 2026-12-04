@@ -1,14 +1,48 @@
 [package]
 name = "gemini-unbox"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.85"
-description = "Break Gemini App out of its sandbox on macOS & Windows — zero-dependency Rust MCP host runner with a Gemini-anchored native approval bar"
+description = "Lightweight native Rust MCP host runner for Gemini Desktop App on macOS & Windows with progressive confirmation and a companion capsule"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/M-Adoo/gemini-unbox"
-keywords = ["mcp", "gemini", "sandbox", "ai-agent", "cli"]
+keywords = ["mcp", "gemini", "ai-agent", "cli", "devtools"]
 categories = ["command-line-utilities", "development-tools"]
+exclude = ["assets/*"]
+
+[dependencies]
+dirs = "6"
+fd-lock = "4"
+lexopt = "0.3"
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+rfd = "0.16"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-{ target }{ binary-ext }"
