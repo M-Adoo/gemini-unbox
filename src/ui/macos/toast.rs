@@ -11,14 +11,15 @@
 //! - In-place seamless transition when clicking `[更新]` (`"正在核验 SHA-256 并后台热更新…"`).
 
 use super::kit::{
-    ALIGN_CENTER, ALIGN_LEFT, LINE_BREAK_TRUNCATE_TAIL, LINE_BREAK_WORD_WRAP, PrismPalette, Rgba,
-    add_subview, animate_layer_slide_x, attach_hover_tracking, create_non_activating_panel,
-    is_dark_mode, main_or_primary_visible_frame, make_gradient_layer, make_label, make_layer_view,
-    make_prism_badge, make_prism_glass_shell, point, rect, set_accessory_activation_policy,
-    set_layer_bg, set_layer_border, set_layer_corner_radius, shared_app, srgb, stop_app_loop,
-    sys_font, view_layer,
+    ALIGN_CENTER, ALIGN_LEFT, LINE_BREAK_TRUNCATE_TAIL, LINE_BREAK_WORD_WRAP, MainObj,
+    PrismPalette, Rgba, add_subview, animate_layer_slide_x, attach_hover_tracking,
+    create_non_activating_panel, is_dark_mode, main_or_primary_visible_frame, make_gradient_layer,
+    make_label, make_layer_view, make_prism_badge, make_prism_glass_shell, point, rect,
+    set_accessory_activation_policy, set_layer_bg, set_layer_border, set_layer_corner_radius,
+    shared_app, srgb, stop_app_loop, sys_font, view_layer,
 };
 use crate::exec::is_macos_aqua_session;
+use crate::fs_store::{is_gemini_unbox_process, write_private_bytes_atomic};
 use crate::paths::config_dir;
 use crate::ui::{claim_active_toast_slot, is_active_toast_slot};
 use objc2::rc::{Retained, autoreleasepool};
@@ -27,7 +28,6 @@ use objc2::{class, msg_send, sel};
 use objc2_foundation::{NSString, ns_string};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 const TOAST_W: f64 = 386.0;
@@ -55,12 +55,13 @@ struct ToastGlobal {
     tick: u32,
     hovered: bool,
     updating_in_place: bool,
-    glass_root_addr: usize,
-    bar_grad_addr: usize,
-    pause_pill_addr: usize,
-    title_lbl_addr: usize,
-    body_lbl_addr: usize,
-    update_btn_addr: usize,
+    panel: Option<MainObj>,
+    glass_root: Option<MainObj>,
+    bar_grad: Option<MainObj>,
+    pause_pill: Option<MainObj>,
+    title_lbl: Option<MainObj>,
+    body_lbl: Option<MainObj>,
+    update_btn: Option<MainObj>,
     buttons: Vec<ToastBtnEntry>,
 }
 
@@ -70,7 +71,6 @@ struct ToastClasses {
     btn: &'static AnyClass,
 }
 
-static PANEL_PTR: AtomicUsize = AtomicUsize::new(0);
 static STATE: OnceLock<Mutex<ToastGlobal>> = OnceLock::new();
 static CLASSES: OnceLock<ToastClasses> = OnceLock::new();
 
@@ -106,10 +106,11 @@ unsafe extern "C-unwind" fn toast_mouse_entered(
         && let Ok(mut g) = lock.lock()
     {
         g.hovered = true;
-        if g.pause_pill_addr != 0 && !g.updating_in_place {
-            let pill = unsafe { &*(g.pause_pill_addr as *const AnyObject) };
+        if !g.updating_in_place
+            && let Some(ref pill) = g.pause_pill
+        {
             unsafe {
-                let _: () = msg_send![pill, setHidden: false];
+                let _: () = msg_send![pill.as_ref(), setHidden: false];
             }
         }
     }
@@ -124,10 +125,9 @@ unsafe extern "C-unwind" fn toast_mouse_exited(
         && let Ok(mut g) = lock.lock()
     {
         g.hovered = false;
-        if g.pause_pill_addr != 0 {
-            let pill = unsafe { &*(g.pause_pill_addr as *const AnyObject) };
+        if let Some(ref pill) = g.pause_pill {
             unsafe {
-                let _: () = msg_send![pill, setHidden: true];
+                let _: () = msg_send![pill.as_ref(), setHidden: true];
             }
         }
     }
@@ -138,6 +138,9 @@ unsafe extern "C-unwind" fn btn_mouse_entered(
     _cmd: Sel,
     _ev: *mut AnyObject,
 ) {
+    if this.is_null() {
+        return;
+    }
     let addr = this as usize;
     if let Some(lock) = STATE.get()
         && let Ok(g) = lock.lock()
@@ -153,6 +156,9 @@ unsafe extern "C-unwind" fn btn_mouse_exited(
     _cmd: Sel,
     _ev: *mut AnyObject,
 ) {
+    if this.is_null() {
+        return;
+    }
     let addr = this as usize;
     if let Some(lock) = STATE.get()
         && let Ok(g) = lock.lock()
@@ -164,6 +170,9 @@ unsafe extern "C-unwind" fn btn_mouse_exited(
 }
 
 unsafe extern "C-unwind" fn btn_mouse_up(this: *const AnyObject, _cmd: Sel, _ev: *mut AnyObject) {
+    if this.is_null() {
+        return;
+    }
     let this_addr = this as usize;
     let Some(lock) = STATE.get() else {
         return;
@@ -184,24 +193,20 @@ unsafe extern "C-unwind" fn btn_mouse_up(this: *const AnyObject, _cmd: Sel, _ev:
                     g.phase = 1;
                     g.tick = HOLD_TOTAL_TICKS.saturating_sub(56);
                     unsafe {
-                        if g.pause_pill_addr != 0 {
-                            let pill = &*(g.pause_pill_addr as *const AnyObject);
-                            let _: () = msg_send![pill, setHidden: true];
+                        if let Some(ref pill) = g.pause_pill {
+                            let _: () = msg_send![pill.as_ref(), setHidden: true];
                         }
-                        if g.title_lbl_addr != 0 {
-                            let t_lbl = &*(g.title_lbl_addr as *const AnyObject);
+                        if let Some(ref t_lbl) = g.title_lbl {
                             let ns = NSString::from_str("正在核验 SHA-256 并后台热更新…");
-                            let _: () = msg_send![t_lbl, setStringValue: &*ns];
+                            let _: () = msg_send![t_lbl.as_ref(), setStringValue: &*ns];
                         }
-                        if g.body_lbl_addr != 0 {
-                            let b_lbl = &*(g.body_lbl_addr as *const AnyObject);
+                        if let Some(ref b_lbl) = g.body_lbl {
                             let ns =
                                 NSString::from_str("更新完成后伴随胶囊与守护进程将自动无感重载");
-                            let _: () = msg_send![b_lbl, setStringValue: &*ns];
+                            let _: () = msg_send![b_lbl.as_ref(), setStringValue: &*ns];
                         }
-                        if g.update_btn_addr != 0 {
-                            let u_btn = &*(g.update_btn_addr as *const AnyObject);
-                            let _: () = msg_send![u_btn, setHidden: true];
+                        if let Some(ref u_btn) = g.update_btn {
+                            let _: () = msg_send![u_btn.as_ref(), setHidden: true];
                         }
                     }
                 }
@@ -219,25 +224,22 @@ fn begin_glide_out(g: &mut ToastGlobal) {
     }
     g.phase = 2;
     g.tick = 0;
-    if g.glass_root_addr != 0 {
-        let glass = unsafe { &*(g.glass_root_addr as *const AnyObject) };
-        if let Some(gl) = view_layer(glass) {
-            unsafe {
-                let fade: Retained<AnyObject> = msg_send![
-                    class!(CABasicAnimation),
-                    animationWithKeyPath: ns_string!("opacity")
-                ];
-                let from_n: Retained<AnyObject> =
-                    msg_send![class!(NSNumber), numberWithDouble: 1.0f64];
-                let to_n: Retained<AnyObject> =
-                    msg_send![class!(NSNumber), numberWithDouble: 0.0f64];
-                let _: () = msg_send![&fade, setFromValue: &*from_n];
-                let _: () = msg_send![&fade, setToValue: &*to_n];
-                let _: () = msg_send![&fade, setDuration: 0.18f64];
-                let _: () = msg_send![&fade, setRemovedOnCompletion: false];
-                let _: () = msg_send![&gl, setOpacity: 0.0f32];
-                let _: () = msg_send![&gl, addAnimation: &*fade, forKey: ns_string!("toastOut")];
-            }
+    if let Some(ref glass) = g.glass_root
+        && let Some(gl) = view_layer(glass.as_ref())
+    {
+        unsafe {
+            let fade: Retained<AnyObject> = msg_send![
+                class!(CABasicAnimation),
+                animationWithKeyPath: ns_string!("opacity")
+            ];
+            let from_n: Retained<AnyObject> = msg_send![class!(NSNumber), numberWithDouble: 1.0f64];
+            let to_n: Retained<AnyObject> = msg_send![class!(NSNumber), numberWithDouble: 0.0f64];
+            let _: () = msg_send![&fade, setFromValue: &*from_n];
+            let _: () = msg_send![&fade, setToValue: &*to_n];
+            let _: () = msg_send![&fade, setDuration: 0.18f64];
+            let _: () = msg_send![&fade, setRemovedOnCompletion: false];
+            let _: () = msg_send![&gl, setOpacity: 0.0f32];
+            let _: () = msg_send![&gl, addAnimation: &*fade, forKey: ns_string!("toastOut")];
         }
     }
 }
@@ -247,52 +249,53 @@ unsafe extern "C-unwind" fn on_toast_tick(
     _cmd: Sel,
     _timer: *mut AnyObject,
 ) {
-    let panel_ptr = PANEL_PTR.load(Ordering::SeqCst) as *const AnyObject;
-    if panel_ptr.is_null() {
-        return;
-    }
-    let panel = unsafe { &*panel_ptr };
     autoreleasepool(|_| {
         let Some(lock) = STATE.get() else {
             return;
         };
-        let Ok(mut g) = lock.lock() else {
-            return;
-        };
+        let mut stop_panel: Option<MainObj> = None;
+        if let Ok(mut g) = lock.lock() {
+            let Some(panel_obj) = g.panel.clone() else {
+                return;
+            };
 
-        if g.tick % 6 == 0 && !is_active_toast_slot(&g.slot_token) {
-            stop_app_loop(panel);
-            return;
-        }
-
-        match g.phase {
-            1 => {
-                if !g.hovered || g.updating_in_place {
-                    g.tick += 1;
-                }
-                let rem = 1.0 - (g.tick as f64 / HOLD_TOTAL_TICKS as f64).clamp(0.0, 1.0);
-                if g.bar_grad_addr != 0 {
-                    let grad = unsafe { &*(g.bar_grad_addr as *const AnyObject) };
-                    let cur_w = (BAR_MAX_W * rem).max(0.0);
-                    unsafe {
-                        let _: () = msg_send![class!(CATransaction), begin];
-                        let _: () = msg_send![class!(CATransaction), setDisableActions: true];
-                        let _: () = msg_send![grad, setFrame: rect(0.0, 0.0, cur_w, 2.5)];
-                        let _: () = msg_send![class!(CATransaction), commit];
+            if g.tick % 6 == 0 && !is_active_toast_slot(&g.slot_token) {
+                stop_panel = Some(panel_obj);
+            } else {
+                match g.phase {
+                    1 => {
+                        if !g.hovered || g.updating_in_place {
+                            g.tick += 1;
+                        }
+                        let rem = 1.0 - (g.tick as f64 / HOLD_TOTAL_TICKS as f64).clamp(0.0, 1.0);
+                        if let Some(ref grad) = g.bar_grad {
+                            let cur_w = (BAR_MAX_W * rem).max(0.0);
+                            unsafe {
+                                let _: () = msg_send![class!(CATransaction), begin];
+                                let _: () =
+                                    msg_send![class!(CATransaction), setDisableActions: true];
+                                let _: () =
+                                    msg_send![grad.as_ref(), setFrame: rect(0.0, 0.0, cur_w, 2.5)];
+                                let _: () = msg_send![class!(CATransaction), commit];
+                            }
+                        }
+                        if g.tick >= HOLD_TOTAL_TICKS {
+                            begin_glide_out(&mut g);
+                        }
                     }
-                }
-                if g.tick >= HOLD_TOTAL_TICKS {
-                    begin_glide_out(&mut g);
-                }
-            }
-            2 => {
-                g.tick += 1;
-                if g.tick >= 8 {
-                    g.phase = 3;
-                    stop_app_loop(panel);
+                    2 => {
+                        g.tick += 1;
+                        if g.tick >= 8 {
+                            g.phase = 3;
+                            stop_panel = Some(panel_obj);
+                        }
+                    }
+                    _ => {}
                 }
             }
-            _ => {}
+        }
+        if let Some(panel_obj) = stop_panel {
+            stop_app_loop(panel_obj.as_ref());
         }
     });
 }
@@ -386,17 +389,14 @@ fn replace_prior_toast_pid() {
     let pid_path = toast_pid_path();
     if let Ok(raw) = fs::read_to_string(&pid_path)
         && let Ok(old_pid) = raw.trim().parse::<i32>()
-        && old_pid > 1
         && old_pid as u32 != std::process::id()
+        && is_gemini_unbox_process(old_pid)
     {
         unsafe {
             let _ = libc::kill(old_pid, libc::SIGTERM);
         }
     }
-    if let Some(parent) = pid_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let _ = fs::write(&pid_path, format!("{}\n", std::process::id()));
+    let _ = write_private_bytes_atomic(&pid_path, format!("{}\n", std::process::id()).as_bytes());
 }
 
 pub fn run_macos_toast(title: &str, body: &str, action_update: bool) -> Result<(), String> {
@@ -513,7 +513,7 @@ pub fn run_macos_toast(title: &str, body: &str, action_update: bool) -> Result<(
         add_subview(&hover_surf, &pause_pill);
 
         // 3. Optional 1-Click Update Pill Button
-        let mut update_btn_addr = 0usize;
+        let mut update_btn_obj = None;
         if action_update {
             let u_rest = (0.145, 0.388, 0.922, 1.0);
             let u_hover = (0.231, 0.510, 0.965, 1.0);
@@ -535,13 +535,14 @@ pub fn run_macos_toast(title: &str, body: &str, action_update: bool) -> Result<(
                 LINE_BREAK_TRUNCATE_TAIL,
             );
             add_subview(&up_btn, &u_lbl);
-            update_btn_addr = Retained::as_ptr(&up_btn) as usize;
+            let u_addr = Retained::as_ptr(&up_btn) as usize;
             buttons.push(ToastBtnEntry {
-                addr: update_btn_addr,
+                addr: u_addr,
                 action: ToastBtnAction::TriggerUpdate,
                 rest_bg: u_rest,
                 hover_bg: u_hover,
             });
+            update_btn_obj = Some(MainObj::new(&up_btn));
             add_subview(&hover_surf, &up_btn);
         }
 
@@ -579,7 +580,7 @@ pub fn run_macos_toast(title: &str, body: &str, action_update: bool) -> Result<(
 
         // 5. Bottom 2.5pt Glowing Stream Countdown Bar
         let bar_track = make_layer_view(class!(NSView), rect(12.0, 2.5, BAR_MAX_W, 2.5));
-        let mut bar_grad_addr = 0usize;
+        let mut bar_grad_obj = None;
         if let Some(tl) = view_layer(&bar_track) {
             set_layer_corner_radius(&tl, 1.25);
             set_layer_bg(
@@ -597,10 +598,10 @@ pub fn run_macos_toast(title: &str, body: &str, action_update: bool) -> Result<(
                 point(1.0, 0.5),
                 1.25,
             );
-            bar_grad_addr = Retained::as_ptr(&grad) as usize;
             unsafe {
                 let _: () = msg_send![&tl, addSublayer: &*grad];
             }
+            bar_grad_obj = Some(MainObj::new(&grad));
         }
         add_subview(&hover_surf, &bar_track);
 
@@ -610,20 +611,19 @@ pub fn run_macos_toast(title: &str, body: &str, action_update: bool) -> Result<(
             let _: () = msg_send![&panel, setContentView: &*stage];
         }
 
-        let glass_root_addr = Retained::as_ptr(&glass_root) as usize;
-        PANEL_PTR.store(Retained::as_ptr(&panel) as usize, Ordering::SeqCst);
         let _ = STATE.set(Mutex::new(ToastGlobal {
             slot_token: slot_token.clone(),
             phase: 1,
             tick: 0,
             hovered: false,
             updating_in_place: false,
-            glass_root_addr,
-            bar_grad_addr,
-            pause_pill_addr: Retained::as_ptr(&pause_pill) as usize,
-            title_lbl_addr: Retained::as_ptr(&title_lbl) as usize,
-            body_lbl_addr: Retained::as_ptr(&body_lbl) as usize,
-            update_btn_addr,
+            panel: Some(MainObj::new(&panel)),
+            glass_root: Some(MainObj::new(&glass_root)),
+            bar_grad: bar_grad_obj,
+            pause_pill: Some(MainObj::new(&pause_pill)),
+            title_lbl: Some(MainObj::new(&title_lbl)),
+            body_lbl: Some(MainObj::new(&body_lbl)),
+            update_btn: update_btn_obj,
             buttons,
         }));
 
@@ -643,7 +643,6 @@ pub fn run_macos_toast(title: &str, body: &str, action_update: bool) -> Result<(
             let _: () = msg_send![&panel, orderFrontRegardless];
             let _: () = msg_send![&panel, invalidateShadow];
         }
-        // 120Hz QuartzCore GPU spring slide-in from right (+26pt -> 0) + crisp fade-in
         if let Some(gl) = view_layer(&glass_root) {
             animate_layer_slide_x(&gl, -26.0, 0.30);
             unsafe {
@@ -666,7 +665,17 @@ pub fn run_macos_toast(title: &str, body: &str, action_update: bool) -> Result<(
             let _: () = msg_send![&app, run];
             let _: () = msg_send![&timer, invalidate];
         }
-        PANEL_PTR.store(0, Ordering::SeqCst);
+        if let Some(lock) = STATE.get()
+            && let Ok(mut g) = lock.lock()
+        {
+            g.panel = None;
+            g.glass_root = None;
+            g.bar_grad = None;
+            g.pause_pill = None;
+            g.title_lbl = None;
+            g.body_lbl = None;
+            g.update_btn = None;
+        }
         Ok(())
     });
 

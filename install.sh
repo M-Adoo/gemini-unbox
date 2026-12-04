@@ -39,6 +39,13 @@ esac
 
 if [ -n "${GEMINI_UNBOX_RELEASE_BASE_URL:-}" ]; then
   BASE_URL="${GEMINI_UNBOX_RELEASE_BASE_URL%/}"
+  case "$BASE_URL" in
+    https://*|file://*) ;;
+    *)
+      echo "Error: refusing insecure GEMINI_UNBOX_RELEASE_BASE_URL '$BASE_URL' (only https:// or file:// is permitted)." >&2
+      exit 1
+      ;;
+  esac
 elif [ "$VERSION" = "latest" ]; then
   BASE_URL="https://github.com/${REPO}/releases/latest/download"
 else
@@ -49,15 +56,40 @@ else
   BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
 fi
 
-TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/gemini-unbox-install.XXXXXX")"
+case "$REPO" in
+  */*)
+    OWNER_PART="${REPO%%/*}"
+    NAME_PART="${REPO#*/}"
+    case "$NAME_PART" in
+      */*|'') echo "Error: invalid GEMINI_UNBOX_REPO '$REPO' (expected '<owner>/<repo>')." >&2; exit 1 ;;
+    esac
+    case "${OWNER_PART}${NAME_PART}" in
+      ''|*[!A-Za-z0-9._-]*) echo "Error: invalid characters in GEMINI_UNBOX_REPO '$REPO'." >&2; exit 1 ;;
+    esac
+    ;;
+  *)
+    echo "Error: invalid GEMINI_UNBOX_REPO '$REPO' (expected '<owner>/<repo>')." >&2
+    exit 1
+    ;;
+esac
+
+TMP_DIR="$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/gemini-unbox-install.XXXXXX")"
 cleanup() {
   rm -rf "$TMP_DIR"
 }
 trap cleanup EXIT INT TERM
 
 echo "Downloading ${ASSET} and SHA256SUMS.txt from ${BASE_URL}..."
-/usr/bin/curl -fsSL --connect-timeout 15 --max-time 60 -o "${TMP_DIR}/SHA256SUMS.txt" "${BASE_URL}/SHA256SUMS.txt"
-/usr/bin/curl -fsSL --connect-timeout 15 --max-time 180 -o "${TMP_DIR}/${ASSET}" "${BASE_URL}/${ASSET}"
+case "$BASE_URL" in
+  https://*)
+    /usr/bin/curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 60 -o "${TMP_DIR}/SHA256SUMS.txt" "${BASE_URL}/SHA256SUMS.txt"
+    /usr/bin/curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 15 --max-time 180 -o "${TMP_DIR}/${ASSET}" "${BASE_URL}/${ASSET}"
+    ;;
+  *)
+    /usr/bin/curl -fsSL --connect-timeout 15 --max-time 60 -o "${TMP_DIR}/SHA256SUMS.txt" "${BASE_URL}/SHA256SUMS.txt"
+    /usr/bin/curl -fsSL --connect-timeout 15 --max-time 180 -o "${TMP_DIR}/${ASSET}" "${BASE_URL}/${ASSET}"
+    ;;
+esac
 
 EXPECTED_SHA="$(/usr/bin/awk -v target="$ASSET" '
   /^[[:space:]]*#/ || NF < 2 { next }

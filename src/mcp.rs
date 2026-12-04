@@ -3,12 +3,12 @@
 //! Strictly unidirectional (`L4.0`):
 //! - Metadata RPCs (`initialize`, `ping`, `tools/list`, `host_allowlist`) run synchronously on
 //!   the reader loop with zero thread allocation.
-//! - Execution RPCs (`host_run`, `host_exec`, `host_allow`) run on detached worker threads tracked
+//! - Execution RPCs (`host_run`, `host_exec`, `host_allow`) run on bounded worker threads tracked
 //!   via an atomic/condvar counter (`InFlightTracker`) so long-lived MCP sessions never accumulate
-//!   finished `JoinHandle`s in memory.
+//!   finished `JoinHandle`s or spawn unbounded threads.
 
 use crate::exec::ExecResult;
-use crate::fs_store::{now_unix_secs, sha256_bytes_hex, update_json_locked};
+use crate::fs_store::{constant_time_eq, csprng_token_hex, now_unix_secs, update_json_locked};
 use crate::history::{
     clear_recent_on_fast_pass, lookup_prior_allow_count, record_manual_execution,
 };
@@ -26,7 +26,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
@@ -34,6 +33,8 @@ const SERVER_NAME: &str = "gemini-unbox";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const TICKET_TTL_SECS: u64 = 24 * 60 * 60;
 const MAX_STORED_TICKETS: usize = 64;
+const MAX_JSONRPC_LINE_BYTES: usize = 1024 * 1024;
+const MAX_CONCURRENT_WORKERS: usize = 16;
 
 fn default_version() -> u32 {
     1
@@ -94,8 +95,17 @@ struct WorkerGuard {
 }
 
 impl WorkerGuard {
-    fn enter(tracker: Arc<InFlightTracker>) -> Self {
+    fn enter_bounded(tracker: Arc<InFlightTracker>) -> Self {
         if let Ok(mut g) = tracker.active.lock() {
+            while *g >= MAX_CONCURRENT_WORKERS {
+                match tracker.cvar.wait(g) {
+                    Ok(next) => g = next,
+                    Err(poisoned) => {
+                        g = poisoned.into_inner();
+                        break;
+                    }
+                }
+            }
             *g += 1;
         }
         Self { tracker }
@@ -106,14 +116,10 @@ impl Drop for WorkerGuard {
     fn drop(&mut self) {
         if let Ok(mut g) = self.tracker.active.lock() {
             *g = g.saturating_sub(1);
-            if *g == 0 {
-                self.tracker.cvar.notify_all();
-            }
+            self.tracker.cvar.notify_all();
         }
     }
 }
-
-static NEXT_TICKET_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn tickets_path_for(policy: &PolicyConfig) -> PathBuf {
     policy.state_dir().join("tickets.json")
@@ -121,17 +127,8 @@ fn tickets_path_for(policy: &PolicyConfig) -> PathBuf {
 
 fn mint_progressive_ticket(policy: &PolicyConfig, argv: &[String], cwd: &Path) -> String {
     let now = now_unix_secs();
-    let seq = NEXT_TICKET_SEQ.fetch_add(1, Ordering::Relaxed);
     let cwd_str = cwd.display().to_string();
-    let seed = format!(
-        "{}:{}:{}:{}:{}",
-        now,
-        std::process::id(),
-        seq,
-        cwd_str,
-        argv.join("\x1f")
-    );
-    let token = format!("gu_{}", &sha256_bytes_hex(seed.as_bytes())[..24]);
+    let token = format!("gu_{}", &csprng_token_hex()[..32]);
     let path = tickets_path_for(policy);
 
     let _ = update_json_locked(&path, true, |doc: &mut TicketsDoc| {
@@ -172,11 +169,11 @@ fn consume_progressive_ticket(
     update_json_locked(&path, true, |doc: &mut TicketsDoc| {
         doc.tickets
             .retain(|t| now.saturating_sub(t.created_secs) < TICKET_TTL_SECS);
-        if let Some(pos) = doc
-            .tickets
-            .iter()
-            .position(|t| t.cwd == cwd_str && t.argv == argv && t.token == tok)
-        {
+        if let Some(pos) = doc.tickets.iter().position(|t| {
+            t.cwd == cwd_str
+                && t.argv == argv
+                && constant_time_eq(t.token.as_bytes(), tok.as_bytes())
+        }) {
             doc.tickets.remove(pos);
             Ok(true)
         } else {
@@ -184,6 +181,58 @@ fn consume_progressive_ticket(
         }
     })
     .unwrap_or(false)
+}
+
+/// Read one newline-delimited JSON-RPC message up to `max_bytes`, draining and rejecting oversized
+/// lines without unbounded heap growth.
+fn read_bounded_jsonrpc_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> io::Result<Option<Result<String, ()>>> {
+    let mut buf = Vec::new();
+    let mut over_limit = false;
+
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if buf.is_empty() && !over_limit {
+                return Ok(None);
+            }
+            if over_limit {
+                return Ok(Some(Err(())));
+            }
+            return Ok(Some(Ok(String::from_utf8_lossy(&buf).into_owned())));
+        }
+
+        if let Some(nl_idx) = available.iter().position(|&b| b == b'\n') {
+            if !over_limit {
+                if buf.len() + nl_idx <= max_bytes {
+                    buf.extend_from_slice(&available[..nl_idx]);
+                } else {
+                    over_limit = true;
+                }
+            }
+            reader.consume(nl_idx + 1);
+            if over_limit {
+                return Ok(Some(Err(())));
+            }
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+            return Ok(Some(Ok(String::from_utf8_lossy(&buf).into_owned())));
+        }
+
+        let len = available.len();
+        if !over_limit {
+            if buf.len() + len <= max_bytes {
+                buf.extend_from_slice(available);
+            } else {
+                over_limit = true;
+                buf.clear();
+            }
+        }
+        reader.consume(len);
+    }
 }
 
 pub fn run_stdio_server(policy: PolicyConfig) {
@@ -204,12 +253,20 @@ pub fn run_stdio_server(policy: PolicyConfig) {
     trigger_background_update_check();
 
     let stdin = io::stdin();
+    let mut reader = stdin.lock();
     let writer = Arc::new(Mutex::new(io::BufWriter::new(io::stdout())));
     let tracker = Arc::new(InFlightTracker::new());
 
-    for line_res in stdin.lock().lines() {
-        let Ok(line) = line_res else {
-            break;
+    while let Ok(Some(line_res)) = read_bounded_jsonrpc_line(&mut reader, MAX_JSONRPC_LINE_BYTES) {
+        let line = match line_res {
+            Ok(s) => s,
+            Err(()) => {
+                let resp = jsonrpc_error(Value::Null, -32600, "JSON-RPC line exceeds 1 MiB limit");
+                if let Ok(mut out) = writer.lock() {
+                    let _ = write_response(&mut *out, &resp);
+                }
+                continue;
+            }
         };
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -237,7 +294,7 @@ pub fn run_stdio_server(policy: PolicyConfig) {
 
         let policy_clone = policy.clone();
         let writer_clone = Arc::clone(&writer);
-        let worker_guard = WorkerGuard::enter(Arc::clone(&tracker));
+        let worker_guard = WorkerGuard::enter_bounded(Arc::clone(&tracker));
         thread::spawn(move || {
             let _guard = worker_guard;
             if let Some(resp) = handle_request(&policy_clone, &req)
@@ -832,6 +889,7 @@ mod tests {
     use super::*;
     use crate::paths::canonicalize_clean;
     use std::fs;
+    use std::io::Cursor;
 
     fn call_tool_json(policy: &PolicyConfig, name: &str, args_json: &str) -> (Value, bool) {
         let req: Value = serde_json::from_str(&format!(
@@ -850,6 +908,25 @@ mod tests {
             .and_then(Value::as_str)
             .expect("payload text");
         (serde_json::from_str(text).expect("payload json"), is_err)
+    }
+
+    #[test]
+    fn bounded_jsonrpc_reader_rejects_oversized_lines_and_recovers() {
+        let input = b"{\"ok\":1}\n0123456789ABCDEF\n{\"ok\":2}\r\n";
+        let mut cursor = Cursor::new(&input[..]);
+        assert_eq!(
+            read_bounded_jsonrpc_line(&mut cursor, 12).unwrap(),
+            Some(Ok("{\"ok\":1}".to_string()))
+        );
+        assert_eq!(
+            read_bounded_jsonrpc_line(&mut cursor, 12).unwrap(),
+            Some(Err(()))
+        );
+        assert_eq!(
+            read_bounded_jsonrpc_line(&mut cursor, 12).unwrap(),
+            Some(Ok("{\"ok\":2}".to_string()))
+        );
+        assert_eq!(read_bounded_jsonrpc_line(&mut cursor, 12).unwrap(), None);
     }
 
     #[test]
@@ -898,6 +975,12 @@ mod tests {
             p_req2.get("confirmation_mode").and_then(Value::as_str),
             Some("ask_question_progressive")
         );
+        let tok2 = p_req2["allow_once_arguments"]["approval_token"]
+            .as_str()
+            .unwrap();
+        assert_eq!(tok2.len(), 35);
+        assert!(tok2.starts_with("gu_"));
+
         let opts2 = p_req2["ask_question"]["options"].as_array().unwrap();
         assert_eq!(opts2.len(), 3);
         assert!(opts2[1].as_str().unwrap().contains("（已 Allow 1 次）"));

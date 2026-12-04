@@ -14,7 +14,7 @@
 
 use super::kit::{
     ALIGN_CENTER, ALIGN_LEFT, ALIGN_RIGHT, LINE_BREAK_TRUNCATE_MIDDLE, LINE_BREAK_TRUNCATE_TAIL,
-    PrismPalette, Rgba, add_subview, alloc_init_frame, animate_badge_flash,
+    MainObj, PrismPalette, Rgba, add_subview, alloc_init_frame, animate_badge_flash,
     animate_island_spring_transition, animate_layer_slide_x, attach_hover_tracking,
     create_non_activating_panel, fitting_width, is_dark_mode, make_gradient_layer, make_label,
     make_layer_view, make_prism_badge, make_prism_glass_shell, make_symbol_or_label,
@@ -22,7 +22,7 @@ use super::kit::{
     set_accessory_activation_policy, set_layer_bg, set_layer_border, set_layer_corner_radius,
     set_tooltip, shared_app, size, srgb, stop_app_loop, sys_font, view_layer,
 };
-use crate::fs_store::ProcessFileLock;
+use crate::fs_store::{ProcessFileLock, is_gemini_unbox_process, write_private_bytes_atomic};
 use crate::policy::PolicyConfig;
 use crate::ui::companion::{
     CompanionController, CompanionViewModel, DrawerTab, RecentItemStatus, UPDATE_CHECK_TICK_STRIDE,
@@ -58,14 +58,15 @@ struct HostWindowInfo {
     rect: LogicalRect,
 }
 
-#[derive(Copy, Clone)]
+#[derive(Clone)]
 struct HoverStyle {
     view_addr: usize,
+    view: MainObj,
     rest_bg: Rgba,
     hover_bg: Rgba,
     rest_border: Option<(f64, Rgba)>,
     hover_border: Option<(f64, Rgba)>,
-    linked_reveal_addr: Option<usize>,
+    linked_reveal: Option<MainObj>,
 }
 
 #[derive(Copy, Clone, PartialEq)]
@@ -140,6 +141,8 @@ impl CollapsedMetrics {
 
 struct MacCompanionGlobal {
     ctrl: CompanionController,
+    panel: Option<MainObj>,
+    anim_target: Option<MainObj>,
     right_inset: f64,
     bottom_offset: f64,
     locked_win_num: isize,
@@ -154,8 +157,8 @@ struct MacCompanionGlobal {
     tick_counter: u32,
     action_map: Vec<(usize, UiAction)>,
     hover_map: Vec<HoverStyle>,
-    capsule_tint_addr: usize,
-    anim_timer_addr: usize,
+    capsule_tint: Option<MainObj>,
+    anim_timer: Option<MainObj>,
     pending_promote: Option<PendingPromote>,
     animate_toggle_delta: Option<f64>,
     celebrate_rules_badge: bool,
@@ -170,8 +173,6 @@ struct CompanionClasses {
     flipped_doc: &'static AnyClass,
 }
 
-static PANEL_PTR: AtomicUsize = AtomicUsize::new(0);
-static ANIM_TARGET_PTR: AtomicUsize = AtomicUsize::new(0);
 static PRESSED_PILL_PTR: AtomicUsize = AtomicUsize::new(0);
 static STATE: OnceLock<Mutex<MacCompanionGlobal>> = OnceLock::new();
 static CLASSES_ONCE: OnceLock<CompanionClasses> = OnceLock::new();
@@ -229,33 +230,31 @@ fn anchored_rect_for_vm(
 }
 
 fn ensure_promote_timer_running(g: &mut MacCompanionGlobal) {
-    if g.anim_timer_addr != 0 {
+    if g.anim_timer.is_some() {
         return;
     }
-    let target_ptr = ANIM_TARGET_PTR.load(Ordering::SeqCst) as *const AnyObject;
-    if target_ptr.is_null() {
+    let Some(ref target) = g.anim_target else {
         return;
-    }
-    let target = unsafe { &*target_ptr };
+    };
     let timer: Retained<AnyObject> = unsafe {
         msg_send![
             class!(NSTimer),
             scheduledTimerWithTimeInterval: 0.020f64,
-            target: target,
+            target: target.as_ref(),
             selector: sel!(onAnimFrame:),
             userInfo: None::<&AnyObject>,
             repeats: true
         ]
     };
-    g.anim_timer_addr = Retained::as_ptr(&timer) as usize;
+    g.anim_timer = Some(MainObj::new(&timer));
 }
 
 fn stop_promote_timer_if_idle(g: &mut MacCompanionGlobal) {
-    if g.pending_promote.is_none() && g.anim_timer_addr != 0 {
-        let t_ptr = g.anim_timer_addr as *const AnyObject;
-        g.anim_timer_addr = 0;
+    if g.pending_promote.is_none()
+        && let Some(timer) = g.anim_timer.take()
+    {
         unsafe {
-            let _: () = msg_send![t_ptr, invalidate];
+            let _: () = msg_send![timer.as_ref(), invalidate];
         }
     }
 }
@@ -409,11 +408,12 @@ fn make_interactive_pill(
     g.action_map.push((addr, action));
     g.hover_map.push(HoverStyle {
         view_addr: addr,
+        view: MainObj::new(&pill),
         rest_bg,
         hover_bg,
         rest_border,
         hover_border,
-        linked_reveal_addr: None,
+        linked_reveal: None,
     });
     pill
 }
@@ -603,11 +603,12 @@ fn make_drawer_tab(
     g.action_map.push((addr, UiAction::SwitchTab(tab)));
     g.hover_map.push(HoverStyle {
         view_addr: addr,
+        view: MainObj::new(&btn),
         rest_bg,
         hover_bg,
         rest_border,
         hover_border: rest_border,
-        linked_reveal_addr: None,
+        linked_reveal: None,
     });
     btn
 }
@@ -617,9 +618,10 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
     let dark = is_dark_mode(&app);
     g.last_dark = dark;
     let classes = ensure_classes();
+    PRESSED_PILL_PTR.store(0, Ordering::SeqCst);
     g.action_map.clear();
     g.hover_map.clear();
-    g.capsule_tint_addr = 0;
+    g.capsule_tint = None;
 
     let toggle_dx = g.animate_toggle_delta.take();
     let celebrate_rules = g.celebrate_rules_badge;
@@ -634,8 +636,6 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
         20.0
     };
 
-    // Outer transparent stage view so `glass_root.layer` is a child layer that QuartzCore can
-    // animate at native 120Hz ProMotion without WindowServer `setFrame:` resize thrashing.
     let stage = make_layer_view(class!(NSView), rect(0.0, 0.0, w, h));
     if let Some(st_layer) = view_layer(&stage) {
         unsafe {
@@ -671,7 +671,7 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
     match vm.mode {
         PanelMode::Collapsed => {
             g.drag_click_expand = true;
-            g.capsule_tint_addr = Retained::as_ptr(&glass_tint) as usize;
+            g.capsule_tint = Some(MainObj::new(&glass_tint));
 
             let surf = alloc_init_frame(classes.drag, rect(0.0, 0.0, w, h));
             attach_hover_tracking(&surf);
@@ -719,7 +719,6 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
 
                 let mut cursor_x = 35.0 + metrics.brand_w;
 
-                // Actionable Pending-Promotion Badge (`⚡ N`), shown ONLY when `recent_total > 0`
                 if let Some(ref pending_txt) = vm.collapsed_pending_pill {
                     cursor_x += 6.0;
                     let pw = metrics.pending_pill_w;
@@ -1283,17 +1282,17 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
                             );
                             set_tooltip(&del, "忽略并移除此记录");
                             set_pill_opacity(&del, 0.30);
-                            let del_addr = Retained::as_ptr(&del) as usize;
                             add_subview(&card, &del);
 
                             let card_addr = Retained::as_ptr(&card) as usize;
                             g.hover_map.push(HoverStyle {
                                 view_addr: card_addr,
+                                view: MainObj::new(&card),
                                 rest_bg: card_rest,
                                 hover_bg: card_hover,
                                 rest_border: Some((1.0, card_border)),
                                 hover_border: Some((1.0, card_border)),
-                                linked_reveal_addr: Some(del_addr),
+                                linked_reveal: Some(MainObj::new(&del)),
                             });
                             add_subview(&doc_view, &card);
                         }
@@ -1366,17 +1365,17 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
                             );
                             set_tooltip(&del, "撤销此白名单规则");
                             set_pill_opacity(&del, 0.34);
-                            let del_addr = Retained::as_ptr(&del) as usize;
                             add_subview(&card, &del);
 
                             let card_addr = Retained::as_ptr(&card) as usize;
                             g.hover_map.push(HoverStyle {
                                 view_addr: card_addr,
+                                view: MainObj::new(&card),
                                 rest_bg: card_rest,
                                 hover_bg: card_hover,
                                 rest_border: Some((1.0, card_border)),
                                 hover_border: Some((1.0, card_border)),
-                                linked_reveal_addr: Some(del_addr),
+                                linked_reveal: Some(MainObj::new(&del)),
                             });
                             add_subview(&doc_view, &card);
                         }
@@ -1449,17 +1448,17 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
                             );
                             set_tooltip(&del, "移除此项");
                             set_pill_opacity(&del, 0.34);
-                            let del_addr = Retained::as_ptr(&del) as usize;
                             add_subview(&card, &del);
 
                             let card_addr = Retained::as_ptr(&card) as usize;
                             g.hover_map.push(HoverStyle {
                                 view_addr: card_addr,
+                                view: MainObj::new(&card),
                                 rest_bg: card_rest,
                                 hover_bg: card_hover,
                                 rest_border: Some((1.0, card_border)),
                                 hover_border: Some((1.0, card_border)),
-                                linked_reveal_addr: Some(del_addr),
+                                linked_reveal: Some(MainObj::new(&del)),
                             });
                             add_subview(&doc_view, &card);
                         }
@@ -1562,17 +1561,16 @@ fn apply_hover_state(view_addr: usize, entered: bool) {
     let Some(lock) = STATE.get() else {
         return;
     };
-    let Ok(g) = lock.lock() else {
+    let Ok(g) = lock.try_lock() else {
         return;
     };
     if let Some(style) = g
         .hover_map
         .iter()
         .find(|h| h.view_addr == view_addr)
-        .copied()
+        .cloned()
     {
-        let view = unsafe { &*(style.view_addr as *const AnyObject) };
-        if let Some(layer) = view_layer(view) {
+        if let Some(layer) = view_layer(style.view.as_ref()) {
             set_layer_bg(
                 &layer,
                 if entered {
@@ -1589,9 +1587,8 @@ fn apply_hover_state(view_addr: usize, entered: bool) {
                 set_layer_border(&layer, bw, bc);
             }
         }
-        if let Some(rev_addr) = style.linked_reveal_addr {
-            let rev_view = unsafe { &*(rev_addr as *const AnyObject) };
-            set_pill_opacity(rev_view, if entered { 0.92 } else { 0.34 });
+        if let Some(ref rev_view) = style.linked_reveal {
+            set_pill_opacity(rev_view.as_ref(), if entered { 0.92 } else { 0.34 });
         }
     }
 }
@@ -1649,22 +1646,20 @@ unsafe extern "C-unwind" fn drag_mouse_entered(
     _ev: *mut AnyObject,
 ) {
     if let Some(lock) = STATE.get()
-        && let Ok(g) = lock.lock()
+        && let Ok(g) = lock.try_lock()
         && g.ctrl.mode == PanelMode::Collapsed
-        && g.capsule_tint_addr != 0
+        && let Some(ref tint) = g.capsule_tint
+        && let Some(layer) = view_layer(tint.as_ref())
     {
-        let tint = unsafe { &*(g.capsule_tint_addr as *const AnyObject) };
-        if let Some(layer) = view_layer(tint) {
-            set_layer_border(
-                &layer,
-                1.2,
-                if g.last_dark {
-                    (0.62, 0.78, 1.0, 0.56)
-                } else {
-                    (0.15, 0.42, 0.95, 0.36)
-                },
-            );
-        }
+        set_layer_border(
+            &layer,
+            1.2,
+            if g.last_dark {
+                (0.62, 0.78, 1.0, 0.56)
+            } else {
+                (0.15, 0.42, 0.95, 0.36)
+            },
+        );
     }
 }
 
@@ -1674,22 +1669,20 @@ unsafe extern "C-unwind" fn drag_mouse_exited(
     _ev: *mut AnyObject,
 ) {
     if let Some(lock) = STATE.get()
-        && let Ok(g) = lock.lock()
+        && let Ok(g) = lock.try_lock()
         && g.ctrl.mode == PanelMode::Collapsed
-        && g.capsule_tint_addr != 0
+        && let Some(ref tint) = g.capsule_tint
+        && let Some(layer) = view_layer(tint.as_ref())
     {
-        let tint = unsafe { &*(g.capsule_tint_addr as *const AnyObject) };
-        if let Some(layer) = view_layer(tint) {
-            set_layer_border(
-                &layer,
-                1.0,
-                if g.last_dark {
-                    (0.580, 0.720, 1.0, 0.36)
-                } else {
-                    (0.080, 0.130, 0.260, 0.18)
-                },
-            );
-        }
+        set_layer_border(
+            &layer,
+            1.0,
+            if g.last_dark {
+                (0.580, 0.720, 1.0, 0.36)
+            } else {
+                (0.080, 0.130, 0.260, 0.18)
+            },
+        );
     }
 }
 
@@ -1728,17 +1721,15 @@ unsafe extern "C-unwind" fn pill_mouse_up(this: *const AnyObject, _cmd: Sel, ev:
     if prev != this_addr || !is_event_inside_view(view, ev) {
         return;
     }
-    let panel_ptr = PANEL_PTR.load(Ordering::SeqCst) as *const AnyObject;
-    if panel_ptr.is_null() {
-        return;
-    }
-    let panel = unsafe { &*panel_ptr };
     let Some(lock) = STATE.get() else {
         return;
     };
 
-    let action = {
+    let (panel_obj, action) = {
         let Ok(mut g) = lock.lock() else {
+            return;
+        };
+        let Some(p_obj) = g.panel.clone() else {
             return;
         };
         if let Some(pending) = g.pending_promote.take() {
@@ -1746,10 +1737,12 @@ unsafe extern "C-unwind" fn pill_mouse_up(this: *const AnyObject, _cmd: Sel, ev:
                 .ctrl
                 .handle_action(UiAction::PromoteRecent(pending.recent_idx), None);
         }
-        g.action_map
+        let act = g
+            .action_map
             .iter()
             .find(|(ptr, _)| *ptr == this_addr)
-            .map(|(_, a)| *a)
+            .map(|(_, a)| *a);
+        (p_obj, act)
     };
     let Some(act) = action else {
         return;
@@ -1765,6 +1758,7 @@ unsafe extern "C-unwind" fn pill_mouse_up(this: *const AnyObject, _cmd: Sel, ev:
         None
     };
 
+    let panel = panel_obj.as_ref();
     if let Ok(mut g) = lock.lock() {
         match act {
             UiAction::PromoteRecent(idx) => {
@@ -1820,16 +1814,12 @@ unsafe extern "C-unwind" fn drag_mouse_down(
     _cmd: Sel,
     _ev: *mut AnyObject,
 ) {
-    let panel_ptr = PANEL_PTR.load(Ordering::SeqCst) as *const AnyObject;
-    if panel_ptr.is_null() {
-        return;
-    }
-    let panel = unsafe { &*panel_ptr };
     if let Some(lock) = STATE.get()
         && let Ok(mut g) = lock.lock()
+        && let Some(ref panel_obj) = g.panel
     {
         let mouse: NSPoint = unsafe { msg_send![class!(NSEvent), mouseLocation] };
-        let frame: NSRect = unsafe { msg_send![panel, frame] };
+        let frame: NSRect = unsafe { msg_send![panel_obj.as_ref(), frame] };
         g.drag_start_mouse = mouse;
         g.drag_start_origin = frame.origin;
         g.dragging_active = true;
@@ -1842,15 +1832,11 @@ unsafe extern "C-unwind" fn drag_mouse_dragged(
     _cmd: Sel,
     _ev: *mut AnyObject,
 ) {
-    let panel_ptr = PANEL_PTR.load(Ordering::SeqCst) as *const AnyObject;
-    if panel_ptr.is_null() {
-        return;
-    }
-    let panel = unsafe { &*panel_ptr };
     let mouse: NSPoint = unsafe { msg_send![class!(NSEvent), mouseLocation] };
     if let Some(lock) = STATE.get()
         && let Ok(mut g) = lock.lock()
         && g.dragging_active
+        && let Some(panel_obj) = g.panel.clone()
     {
         let dx = mouse.x - g.drag_start_mouse.x;
         let dy = mouse.y - g.drag_start_mouse.y;
@@ -1879,22 +1865,19 @@ unsafe extern "C-unwind" fn drag_mouse_dragged(
                 g.bottom_offset = b_off;
             }
             unsafe {
-                let _: () = msg_send![panel, setFrameOrigin: point(nx, ny)];
+                let _: () = msg_send![panel_obj.as_ref(), setFrameOrigin: point(nx, ny)];
             }
         }
     }
 }
 
 unsafe extern "C-unwind" fn drag_mouse_up(_this: *const AnyObject, _cmd: Sel, _ev: *mut AnyObject) {
-    let panel_ptr = PANEL_PTR.load(Ordering::SeqCst) as *const AnyObject;
-    if panel_ptr.is_null() {
-        return;
-    }
-    let panel = unsafe { &*panel_ptr };
-    let frame: NSRect = unsafe { msg_send![panel, frame] };
     if let Some(lock) = STATE.get()
         && let Ok(mut g) = lock.lock()
+        && let Some(panel_obj) = g.panel.clone()
     {
+        let panel = panel_obj.as_ref();
+        let frame: NSRect = unsafe { msg_send![panel, frame] };
         let was_drag = g.did_drag;
         let expand_on_click = g.drag_click_expand;
         g.dragging_active = false;
@@ -1916,16 +1899,14 @@ unsafe extern "C-unwind" fn on_anim_frame(
     _cmd: Sel,
     _timer: *mut AnyObject,
 ) {
-    let panel_ptr = PANEL_PTR.load(Ordering::SeqCst) as *const AnyObject;
-    if panel_ptr.is_null() {
-        return;
-    }
-    let panel = unsafe { &*panel_ptr };
     autoreleasepool(|_| {
         let Some(lock) = STATE.get() else {
             return;
         };
         let Ok(mut g) = lock.lock() else {
+            return;
+        };
+        let Some(panel_obj) = g.panel.clone() else {
             return;
         };
 
@@ -1941,7 +1922,7 @@ unsafe extern "C-unwind" fn on_anim_frame(
             g.pending_promote = None;
             if g.ctrl.handle_action(UiAction::PromoteRecent(idx), None) {
                 g.celebrate_rules_badge = true;
-                rebuild_panel_ui(panel, &mut g, TransitionKind::None);
+                rebuild_panel_ui(panel_obj.as_ref(), &mut g, TransitionKind::None);
             }
         }
 
@@ -1954,22 +1935,24 @@ unsafe extern "C-unwind" fn on_companion_tick(
     _cmd: Sel,
     _timer: *mut AnyObject,
 ) {
-    let panel_ptr = PANEL_PTR.load(Ordering::SeqCst) as *const AnyObject;
-    if panel_ptr.is_null() {
-        return;
-    }
-    let panel = unsafe { &*panel_ptr };
-
     autoreleasepool(|_| {
+        let Some(lock) = STATE.get() else {
+            return;
+        };
+
         if companion_stop_path().exists() || load_saved_ui_state().hidden {
-            stop_app_loop(panel);
+            let panel_opt = lock.lock().ok().and_then(|g| g.panel.clone());
+            if let Some(panel_obj) = panel_opt {
+                stop_app_loop(panel_obj.as_ref());
+            }
             return;
         }
 
-        if let Some(lock) = STATE.get()
-            && let Ok(mut g) = lock.lock()
+        if let Ok(mut g) = lock.lock()
             && !g.dragging_active
+            && let Some(panel_obj) = g.panel.clone()
         {
+            let panel = panel_obj.as_ref();
             let saved = load_saved_ui_state();
             if (g.right_inset - saved.right_inset as f64).abs() > 1.0
                 || (g.bottom_offset - saved.bottom_offset as f64).abs() > 1.0
@@ -2234,7 +2217,10 @@ pub fn run_macos_companion(policy: PolicyConfig) -> Result<(), String> {
     let Some(_lock_guard) = ProcessFileLock::try_acquire(&companion_lock_path()) else {
         return Ok(());
     };
-    let _ = fs::write(companion_pid_path(), format!("{}\n", std::process::id()));
+    let _ = write_private_bytes_atomic(
+        &companion_pid_path(),
+        format!("{}\n", std::process::id()).as_bytes(),
+    );
 
     let saved = load_saved_ui_state();
     let ctrl = CompanionController::new(policy);
@@ -2264,14 +2250,13 @@ pub fn run_macos_companion(policy: PolicyConfig) -> Result<(), String> {
         )
         .ok_or_else(|| "failed to create macOS companion NSPanel".to_string())?;
 
-        PANEL_PTR.store(Retained::as_ptr(&panel) as usize, Ordering::SeqCst);
-
         let classes = ensure_classes();
         let target: Retained<AnyObject> = unsafe { msg_send![classes.timer_target, new] };
-        ANIM_TARGET_PTR.store(Retained::as_ptr(&target) as usize, Ordering::SeqCst);
 
         let global = MacCompanionGlobal {
             ctrl,
+            panel: Some(MainObj::new(&panel)),
+            anim_target: Some(MainObj::new(&target)),
             right_inset: saved.right_inset as f64,
             bottom_offset: saved.bottom_offset as f64,
             locked_win_num: initial_gem.map(|g| g.window_number).unwrap_or(0),
@@ -2286,8 +2271,8 @@ pub fn run_macos_companion(policy: PolicyConfig) -> Result<(), String> {
             tick_counter: 0,
             action_map: Vec::new(),
             hover_map: Vec::new(),
-            capsule_tint_addr: 0,
-            anim_timer_addr: 0,
+            capsule_tint: None,
+            anim_timer: None,
             pending_promote: None,
             animate_toggle_delta: None,
             celebrate_rules_badge: false,
@@ -2320,8 +2305,17 @@ pub fn run_macos_companion(policy: PolicyConfig) -> Result<(), String> {
             let _: () = msg_send![&app, run];
             let _: () = msg_send![&timer, invalidate];
         }
-        ANIM_TARGET_PTR.store(0, Ordering::SeqCst);
-        PANEL_PTR.store(0, Ordering::SeqCst);
+        PRESSED_PILL_PTR.store(0, Ordering::SeqCst);
+        if let Some(lock) = STATE.get()
+            && let Ok(mut g) = lock.lock()
+        {
+            stop_promote_timer_if_idle(&mut g);
+            g.hover_map.clear();
+            g.action_map.clear();
+            g.capsule_tint = None;
+            g.anim_target = None;
+            g.panel = None;
+        }
         Ok(())
     });
 
@@ -2336,7 +2330,7 @@ pub fn diagnose_macos_companion(policy: &PolicyConfig) -> Vec<String> {
     match fs::read_to_string(&pid_path) {
         Ok(raw) => {
             if let Ok(pid) = raw.trim().parse::<i32>() {
-                let alive = pid > 1 && unsafe { libc::kill(pid, 0) } == 0;
+                let alive = is_gemini_unbox_process(pid);
                 if alive {
                     comp_pid = pid as isize;
                 }

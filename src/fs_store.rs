@@ -1,5 +1,5 @@
 //! Layer 0: Cross-process file locking, atomic JSON persistence, SHA-256 checksums,
-//! and zombie-free detached background process spawning.
+//! OS CSPRNG token generation, PID ownership verification, and detached process spawning.
 //!
 //! Depends only on std and crates (`L0` leaf).
 
@@ -7,10 +7,13 @@ use fd_lock::RwLock;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
+use std::collections::hash_map::RandomState;
 use std::fs::{self, File, OpenOptions};
+use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::Builder;
@@ -20,6 +23,103 @@ pub fn now_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Generate a 256-bit (64-hex-char) cryptographically unpredictable token using the host OS CSPRNG
+/// (`/dev/urandom` on Unix, `BCryptGenRandom` on Windows) mixed through SHA-256.
+pub fn csprng_token_hex() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    let mut os_entropy = [0u8; 32];
+    fill_os_csprng(&mut os_entropy);
+
+    let mut hasher = Sha256::new();
+    hasher.update(os_entropy);
+    let rs1 = RandomState::new().build_hasher().finish();
+    let rs2 = RandomState::new().build_hasher().finish();
+    hasher.update(rs1.to_le_bytes());
+    hasher.update(rs2.to_le_bytes());
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(COUNTER.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+    hex_lower(&hasher.finalize())
+}
+
+fn fill_os_csprng(buf: &mut [u8]) {
+    #[cfg(unix)]
+    {
+        if let Ok(mut f) = File::open("/dev/urandom") {
+            let _ = f.read_exact(buf);
+        }
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "bcrypt")]
+        unsafe extern "system" {
+            fn BCryptGenRandom(
+                h_algorithm: *mut core::ffi::c_void,
+                pb_buffer: *mut u8,
+                cb_buffer: u32,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        unsafe {
+            let _ = BCryptGenRandom(
+                core::ptr::null_mut(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            );
+        }
+    }
+}
+
+/// Constant-time byte slice equality check for single-use approval tokens.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Verify on macOS that `pid` is alive, owned by the current UID, and running a `gemini-unbox`
+/// executable image before sending signals (`SIGTERM`) to avoid PID-reuse collateral damage.
+#[cfg(target_os = "macos")]
+pub fn is_gemini_unbox_process(pid: i32) -> bool {
+    unsafe extern "C" {
+        fn proc_pidpath(
+            pid: libc::c_int,
+            buffer: *mut libc::c_void,
+            buffersize: u32,
+        ) -> libc::c_int;
+    }
+
+    if pid <= 1 {
+        return false;
+    }
+    if unsafe { libc::kill(pid, 0) } != 0 {
+        return false;
+    }
+    let mut buf = [0u8; 4096];
+    let len = unsafe { proc_pidpath(pid, buf.as_mut_ptr() as *mut libc::c_void, buf.len() as u32) };
+    if len <= 0 {
+        return false;
+    }
+    let path_str = String::from_utf8_lossy(&buf[..(len as usize).min(buf.len())]);
+    let file_name = Path::new(path_str.as_ref())
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    file_name == "gemini-unbox" || file_name.starts_with("gemini_unbox")
 }
 
 /// Non-blocking single-instance advisory file lock (`flock` on Unix, `LockFileEx` on Windows).
@@ -150,12 +250,9 @@ pub fn read_json_or_default<T: DeserializeOwned + Default>(path: &Path) -> T {
     read_json_strict(path).unwrap_or_default()
 }
 
-/// Atomically serialize `value` as pretty JSON into a unique sibling temp file and persist over `path`.
-pub fn write_json_atomic<T: Serialize>(
-    path: &Path,
-    value: &T,
-    owner_only: bool,
-) -> Result<(), String> {
+/// Atomically write raw bytes into `path` using a `0600` owner-only sibling temp file inside
+/// a `0700` parent directory (used for PID files, slot tokens, stop markers, and `active_exec.json`).
+pub fn write_private_bytes_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -163,14 +260,57 @@ pub fn write_json_atomic<T: Serialize>(
     fs::create_dir_all(parent)
         .map_err(|e| format!("failed to create '{}': {}", parent.display(), e))?;
     #[cfg(unix)]
-    if owner_only {
+    {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
     }
 
+    let prefix = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("runtime.state");
+    let mut tmp = Builder::new()
+        .prefix(&format!(".{}.tmp.", prefix))
+        .tempfile_in(parent)
+        .map_err(|e| format!("failed creating temp file in '{}': {}", parent.display(), e))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tmp
+            .as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600));
+    }
+
+    tmp.write_all(data)
+        .and_then(|_| tmp.flush())
+        .map_err(|e| format!("failed writing temp file for '{}': {}", path.display(), e))?;
+
+    tmp.persist(path)
+        .map(|_| ())
+        .map_err(|e| format!("failed persisting '{}': {}", path.display(), e.error))
+}
+
+/// Atomically serialize `value` as pretty JSON into a unique sibling temp file and persist over `path`.
+pub fn write_json_atomic<T: Serialize>(
+    path: &Path,
+    value: &T,
+    owner_only: bool,
+) -> Result<(), String> {
     let mut serialized = serde_json::to_string_pretty(value)
         .map_err(|e| format!("failed to serialize '{}': {}", path.display(), e))?;
     serialized.push('\n');
+
+    if owner_only {
+        return write_private_bytes_atomic(path, serialized.as_bytes());
+    }
+
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("failed to create '{}': {}", parent.display(), e))?;
 
     let prefix = path
         .file_name()
@@ -180,16 +320,6 @@ pub fn write_json_atomic<T: Serialize>(
         .prefix(&format!(".{}.tmp.", prefix))
         .tempfile_in(parent)
         .map_err(|e| format!("failed creating temp file in '{}': {}", parent.display(), e))?;
-
-    #[cfg(unix)]
-    if owner_only {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = tmp
-            .as_file()
-            .set_permissions(fs::Permissions::from_mode(0o600));
-    }
-    #[cfg(not(unix))]
-    let _ = owner_only;
 
     tmp.write_all(serialized.as_bytes())
         .and_then(|_| tmp.flush())
@@ -248,6 +378,7 @@ pub fn spawn_detached(exe: &Path, args: &[&str]) -> bool {
     }
 }
 
+#[cfg(test)]
 pub fn sha256_bytes_hex(data: &[u8]) -> String {
     let digest = Sha256::digest(data);
     hex_lower(&digest)
@@ -336,6 +467,25 @@ mod tests {
             parse_expected_sha256(sample, "gemini-unbox-x86_64-pc-windows-msvc.exe").unwrap(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn csprng_tokens_and_constant_time_eq_work() {
+        let a = csprng_token_hex();
+        let b = csprng_token_hex();
+        assert_eq!(a.len(), 64);
+        assert_eq!(b.len(), 64);
+        assert_ne!(a, b);
+        assert!(constant_time_eq(a.as_bytes(), a.as_bytes()));
+        assert!(!constant_time_eq(a.as_bytes(), b.as_bytes()));
+        assert!(!constant_time_eq(b"short", b"longer"));
+
+        #[cfg(target_os = "macos")]
+        {
+            assert!(is_gemini_unbox_process(std::process::id() as i32));
+            assert!(!is_gemini_unbox_process(1));
+            assert!(!is_gemini_unbox_process(-1));
+        }
     }
 
     #[test]

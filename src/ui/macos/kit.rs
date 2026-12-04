@@ -41,6 +41,28 @@ unsafe impl RefEncode for OpaqueCGColor {
 pub type CGColorPtr = *mut OpaqueCGColor;
 pub type Rgba = (f64, f64, f64, f64);
 
+/// Strong Objective-C reference (`Retained<AnyObject>`) stored inside single-threaded AppKit
+/// main-loop globals so cached views, layers, and timers never dangle across UI rebuilds.
+#[derive(Clone)]
+pub struct MainObj(Retained<AnyObject>);
+
+// SAFETY: `companion` and `toast` execute all UI construction, mouse events, and NSTimer
+// callbacks exclusively on the AppKit main thread inside `[NSApp run]`.
+unsafe impl Send for MainObj {}
+unsafe impl Sync for MainObj {}
+
+impl MainObj {
+    #[inline]
+    pub fn new(obj: &Retained<AnyObject>) -> Self {
+        Self(obj.clone())
+    }
+
+    #[inline]
+    pub fn as_ref(&self) -> &AnyObject {
+        &self.0
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrismPalette {
     Brand,

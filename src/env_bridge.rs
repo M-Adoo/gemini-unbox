@@ -10,6 +10,39 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+/// Environment variables that alter dynamic library loading, startup script hooks,
+/// command wrappers, or `gemini-unbox`'s own security configuration.
+const BLOCKED_ENV_KEYS: &[&str] = &[
+    "PATH",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "PYTHONHOME",
+    "PYTHONEXECUTABLE",
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "RUBYOPT",
+    "RUBYLIB",
+    "PERL5OPT",
+    "PERL5LIB",
+    "BASH_ENV",
+    "ENV",
+    "ZDOTDIR",
+    "PROMPT_COMMAND",
+    "IFS",
+    "CDPATH",
+    "GLOBIGNORE",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "CARGO_BUILD_RUSTC_WRAPPER",
+    "GIT_SSH_COMMAND",
+    "GIT_SSH",
+    "GIT_EXEC_PATH",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+];
+
 fn default_version() -> u32 {
     1
 }
@@ -56,15 +89,25 @@ impl EnvBridge {
             return Ok(Self::default());
         }
         let raw_doc: EnvBridgeDoc = read_json_strict(path)?;
+        let mut global_env = BTreeMap::new();
+        for (k, v) in raw_doc.global_env {
+            if validate_env_key(&k).is_ok() && !v.contains('\0') {
+                global_env.insert(k, v);
+            }
+        }
         let mut scoped_env: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
         for (prog, vars) in raw_doc.scoped_env {
             let norm = normalize_program_name(&prog);
-            if !norm.is_empty() && !vars.is_empty() {
-                scoped_env.entry(norm).or_default().extend(vars);
+            if !norm.is_empty() {
+                for (k, v) in vars {
+                    if validate_env_key(&k).is_ok() && !v.contains('\0') {
+                        scoped_env.entry(norm.clone()).or_default().insert(k, v);
+                    }
+                }
             }
         }
         Ok(Self {
-            global_env: raw_doc.global_env,
+            global_env,
             scoped_env,
         })
     }
@@ -102,6 +145,9 @@ impl EnvBridge {
         scope_prog: Option<&str>,
     ) -> Result<(), String> {
         validate_env_key(key)?;
+        if value.contains('\0') {
+            return Err("environment variable value must not contain NUL bytes".to_string());
+        }
         match scope_prog {
             Some(prog) => {
                 let norm = normalize_program_name(prog);
@@ -111,10 +157,11 @@ impl EnvBridge {
                 self.scoped_env
                     .entry(norm)
                     .or_default()
-                    .insert(key.to_string(), value.to_string());
+                    .insert(key.trim().to_string(), value.to_string());
             }
             None => {
-                self.global_env.insert(key.to_string(), value.to_string());
+                self.global_env
+                    .insert(key.trim().to_string(), value.to_string());
             }
         }
         Ok(())
@@ -141,13 +188,20 @@ impl EnvBridge {
 
 fn validate_env_key(key: &str) -> Result<(), String> {
     let trimmed = key.trim();
-    if trimmed.is_empty() || trimmed.contains('=') || trimmed.contains('\0') {
+    if trimmed.is_empty()
+        || trimmed.contains('=')
+        || trimmed.contains('\0')
+        || trimmed.chars().any(char::is_control)
+        || trimmed.chars().any(char::is_whitespace)
+    {
         return Err(format!("invalid environment variable name '{}'", key));
     }
-    if matches!(
-        trimmed.to_ascii_uppercase().as_str(),
-        "PATH" | "LD_PRELOAD" | "DYLD_INSERT_LIBRARIES" | "DYLD_LIBRARY_PATH"
-    ) {
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.starts_with("DYLD_")
+        || upper.starts_with("LD_")
+        || upper.starts_with("GEMINI_UNBOX_")
+        || BLOCKED_ENV_KEYS.contains(&upper.as_str())
+    {
         return Err(format!(
             "setting '{}' via env bridge is blocked for safety",
             trimmed
@@ -198,11 +252,22 @@ mod tests {
         assert!(!cargo_vars.iter().any(|(k, _)| k == "GH_TOKEN"));
         assert!(cargo_vars.iter().any(|(k, _)| k == "AWS_PROFILE"));
 
-        assert!(
-            loaded
-                .clone()
-                .set_var("DYLD_INSERT_LIBRARIES", "/tmp/x.dylib", None)
-                .is_err()
-        );
+        for blocked in [
+            "DYLD_INSERT_LIBRARIES",
+            "DYLD_FRAMEWORK_PATH",
+            "LD_LIBRARY_PATH",
+            "BASH_ENV",
+            "NODE_OPTIONS",
+            "PYTHONSTARTUP",
+            "RUSTC_WRAPPER",
+            "GIT_SSH_COMMAND",
+            "GEMINI_UNBOX_ALLOWLIST_PATH",
+        ] {
+            assert!(
+                loaded.clone().set_var(blocked, "/tmp/x", None).is_err(),
+                "expected '{}' to be blocked",
+                blocked
+            );
+        }
     }
 }

@@ -102,11 +102,13 @@ mod imp {
     #[cfg(not(test))]
     use crate::exec::ExecResult;
     use crate::exec::{macos_session_name, run_command_direct};
+    use crate::fs_store::is_gemini_unbox_process;
     use crate::paths::{config_dir, user_home_dir};
+    use crate::policy::{resolve_and_check_safe_dir, validate_argv_basic};
     use serde::{Deserialize, Serialize};
     use serde_json::{Value, json};
     use std::fs;
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
@@ -116,6 +118,8 @@ mod imp {
     use std::time::Duration;
 
     pub const LAUNCH_AGENT_LABEL: &str = "io.gemini-unbox.runner";
+    const MAX_DAEMON_RPC_BYTES: usize = 256 * 1024;
+    const MAX_ACTIVE_DAEMON_JOBS: usize = 16;
     static ACTIVE_EXEC_JOBS: AtomicUsize = AtomicUsize::new(0);
 
     struct ActiveJobGuard;
@@ -174,8 +178,14 @@ mod imp {
             let _ = fs::remove_file(&sock);
         }
 
-        let listener = UnixListener::bind(&sock)
-            .map_err(|e| format!("failed to bind '{}': {}", sock.display(), e))?;
+        let listener = {
+            let prev_mask = unsafe { libc::umask(0o077) };
+            let res = UnixListener::bind(&sock);
+            unsafe {
+                libc::umask(prev_mask);
+            }
+            res.map_err(|e| format!("failed to bind '{}': {}", sock.display(), e))?
+        };
         let _ = fs::set_permissions(&sock, fs::Permissions::from_mode(0o600));
 
         crate::ui::spawn_companion_local();
@@ -218,10 +228,18 @@ mod imp {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
         let mut line = String::new();
         {
-            let mut reader = BufReader::new(stream.try_clone().ok()?);
+            let cloned = stream.try_clone().ok()?;
+            let mut reader = BufReader::new(cloned.take((MAX_DAEMON_RPC_BYTES + 1) as u64));
             if reader.read_line(&mut line).ok()? == 0 {
                 return None;
             }
+        }
+        if line.len() > MAX_DAEMON_RPC_BYTES {
+            let _ = send_json_line(
+                &mut stream,
+                &json!({ "ok": false, "error": "daemon RPC request exceeds 256 KiB limit" }),
+            );
+            return None;
         }
         let req: Value = serde_json::from_str(line.trim()).ok()?;
 
@@ -267,21 +285,47 @@ mod imp {
             return Some(());
         }
 
-        let argv: Vec<String> = req
-            .get("argv")?
-            .as_array()?
-            .iter()
-            .filter_map(|v| v.as_str().map(str::to_string))
-            .collect();
+        let raw_arr = req.get("argv")?.as_array()?;
+        let mut argv = Vec::with_capacity(raw_arr.len());
+        for item in raw_arr {
+            let Some(s) = item.as_str() else {
+                let _ = send_json_line(
+                    &mut stream,
+                    &json!({ "ok": false, "error": "argv elements must all be strings" }),
+                );
+                return None;
+            };
+            argv.push(s.to_string());
+        }
         let cwd = req.get("cwd")?.as_str()?;
         let timeout_secs = req
             .get("timeout_secs")
             .and_then(Value::as_i64)
             .map(|n| n.max(1) as u64);
 
+        if ACTIVE_EXEC_JOBS.load(Ordering::SeqCst) >= MAX_ACTIVE_DAEMON_JOBS {
+            let _ = send_json_line(
+                &mut stream,
+                &json!({ "ok": false, "error": "too many concurrent host commands running" }),
+            );
+            return None;
+        }
+
+        if let Err(err) = validate_argv_basic(&argv) {
+            let _ = send_json_line(&mut stream, &json!({ "ok": false, "error": err }));
+            return None;
+        }
+        let safe_cwd = match resolve_and_check_safe_dir(cwd) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = send_json_line(&mut stream, &json!({ "ok": false, "error": err }));
+                return None;
+            }
+        };
+
         let _job_guard = ActiveJobGuard::acquire();
         let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-        let wire = match run_command_direct(&argv, Path::new(cwd), timeout_secs) {
+        let wire = match run_command_direct(&argv, &safe_cwd, timeout_secs) {
             Ok(res) => DaemonExecWire {
                 ok: true,
                 exit_code: res.exit_code,
@@ -392,14 +436,14 @@ mod imp {
             Some((_, _, Some(cur))) if Some(cur) == old_pid => true,
             _ => false,
         };
-        if still_old {
-            let uid = current_uid();
-            let _ = Command::new("/usr/bin/pkill")
-                .args(["-u", &uid, "-f", "gemini-unbox --runner-daemon"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+        if still_old
+            && let Some(pid) = old_pid
+            && pid > 1
+            && is_gemini_unbox_process(pid as i32)
+        {
+            unsafe {
+                let _ = libc::kill(pid as i32, libc::SIGTERM);
+            }
         }
 
         for _ in 0..40 {
