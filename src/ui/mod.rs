@@ -14,7 +14,9 @@ pub use companion::{
     DEFAULT_BOTTOM_OFFSET, DEFAULT_RIGHT_INSET, SavedUiState, load_saved_ui_state, ui_state_path,
 };
 
-use crate::fs_store::{spawn_detached, update_json_locked};
+#[cfg(target_os = "macos")]
+use crate::fs_store::is_gemini_unbox_process;
+use crate::fs_store::{spawn_detached, update_json_locked, write_private_bytes_atomic};
 use crate::paths::config_dir;
 use crate::policy::PolicyConfig;
 #[cfg(target_os = "macos")]
@@ -82,16 +84,13 @@ pub fn spawn_companion_local() {
 /// Gracefully stop any running `--companion` instance across macOS and Windows.
 pub fn stop_companion_process() {
     let stop_file = companion_stop_path();
-    if let Some(parent) = stop_file.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let _ = fs::write(&stop_file, b"stop\n");
+    let _ = write_private_bytes_atomic(&stop_file, b"stop\n");
 
     #[cfg(target_os = "macos")]
     {
         if let Ok(raw) = fs::read_to_string(companion_pid_path())
             && let Ok(pid) = raw.trim().parse::<i32>()
-            && pid > 1
+            && is_gemini_unbox_process(pid)
         {
             unsafe {
                 let _ = libc::kill(pid, libc::SIGTERM);
@@ -155,10 +154,7 @@ pub(crate) fn claim_active_toast_slot() -> String {
         .unwrap_or(0);
     let token = format!("{}:{}", std::process::id(), nanos);
     let slot = toast_slot_path();
-    if let Some(parent) = slot.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let _ = fs::write(&slot, &token);
+    let _ = write_private_bytes_atomic(&slot, token.as_bytes());
     token
 }
 

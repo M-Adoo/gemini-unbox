@@ -62,13 +62,55 @@ pub fn validate_safe_workspace_dir(canon: &Path) -> Result<(), String> {
         }
     }
 
-    #[cfg(not(windows))]
-    for sys in ["/System", "/etc", "/private/etc", "/bin", "/sbin", "/usr"] {
-        if path_starts_with_root(canon, Path::new(sys)) {
+    for extra_rel in [
+        ".cargo",
+        ".npm",
+        ".azure",
+        ".gcloud",
+        ".helm",
+        ".terraform.d",
+    ] {
+        let sensitive = home_canon.join(extra_rel);
+        let sens_canon = canonicalize_clean(&sensitive).unwrap_or(sensitive);
+        if path_starts_with_root(canon, &sens_canon) {
             return Err(format!(
-                "system directory '{}' cannot be used as a workspace",
-                canon.display()
+                "directory '{}' is inside protected toolchain path '{}' and cannot be used as a workspace",
+                canon.display(),
+                sens_canon.display()
             ));
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        for shared_tmp in ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"] {
+            if raw_paths_equal(canon, Path::new(shared_tmp)) {
+                return Err(format!(
+                    "shared temp root '{}' itself is too broad to use as a workspace; use a subdirectory instead",
+                    canon.display()
+                ));
+            }
+        }
+        for sys in [
+            "/System",
+            "/Library",
+            "/etc",
+            "/private/etc",
+            "/bin",
+            "/sbin",
+            "/usr",
+            "/var/root",
+            "/private/var/root",
+            "/var/db",
+            "/private/var/db",
+            "/cores",
+        ] {
+            if path_starts_with_root(canon, Path::new(sys)) {
+                return Err(format!(
+                    "system directory '{}' cannot be used as a workspace",
+                    canon.display()
+                ));
+            }
         }
     }
 
@@ -76,6 +118,12 @@ pub fn validate_safe_workspace_dir(canon: &Path) -> Result<(), String> {
     {
         let temp_raw = std::env::temp_dir();
         let temp_canon = canonicalize_clean(&temp_raw).unwrap_or(temp_raw);
+        if raw_paths_equal(canon, &temp_canon) {
+            return Err(format!(
+                "shared temp root '{}' itself is too broad to use as a workspace; use a subdirectory instead",
+                canon.display()
+            ));
+        }
         let is_temp_subdir =
             path_starts_with_root(canon, &temp_canon) && !raw_paths_equal(canon, &temp_canon);
 
@@ -130,31 +178,70 @@ fn extract_candidate_path_str(arg: &str) -> Option<&str> {
     if arg.is_empty() || arg == "-" || arg == "--" {
         return None;
     }
-    if let Some(rest) = arg.strip_prefix("--") {
+    let candidate = if let Some(rest) = arg.strip_prefix("--") {
         let (_, val) = rest.split_once('=')?;
-        return (!val.is_empty()).then_some(val);
-    }
-    if let Some(rest) = arg.strip_prefix('-') {
+        (!val.is_empty()).then_some(val)?
+    } else if let Some(rest) = arg.strip_prefix('-') {
         if let Some((_, val)) = rest.split_once('=') {
-            return (!val.is_empty()).then_some(val);
-        }
-        let mut chars = rest.chars();
-        let first = chars.next()?;
-        if first.is_ascii_alphabetic() {
-            let attached = chars.as_str();
-            if !attached.is_empty() {
-                return Some(attached);
+            (!val.is_empty()).then_some(val)?
+        } else {
+            let mut chars = rest.chars();
+            let first = chars.next()?;
+            if !first.is_ascii_alphabetic() {
+                return None;
             }
+            let attached = chars.as_str();
+            (!attached.is_empty()).then_some(attached)?
         }
+    } else {
+        arg
+    };
+
+    Some(
+        candidate
+            .strip_prefix('@')
+            .filter(|s| !s.is_empty())
+            .unwrap_or(candidate),
+    )
+}
+
+fn extract_file_uri_path(raw: &str) -> Option<Result<&str, ()>> {
+    if raw.len() < 7 || !raw[..7].eq_ignore_ascii_case("file://") {
         return None;
     }
-    Some(arg)
+    let mut rest = &raw[7..];
+    if rest.len() >= 10
+        && rest[..9].eq_ignore_ascii_case("localhost")
+        && matches!(rest.as_bytes()[9], b'/' | b'\\')
+    {
+        rest = &rest[9..];
+    }
+    if rest.is_empty() {
+        return Some(Err(()));
+    }
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':' {
+        return Some(Ok(&rest[1..]));
+    }
+    if !rest.starts_with('/') && !rest.starts_with('\\') {
+        return Some(Err(()));
+    }
+    Some(Ok(rest))
 }
 
 fn is_external_filesystem_ref(raw: &str, cwd: &Path, authorized_roots: &[PathBuf]) -> bool {
-    if raw.contains("://") || (raw.contains('@') && raw.contains(':') && !raw.starts_with('/')) {
-        return false;
-    }
+    let raw = match extract_file_uri_path(raw) {
+        Some(Ok(local_path)) => local_path,
+        Some(Err(())) => return true,
+        None => {
+            if raw.contains("://")
+                || (raw.contains('@') && raw.contains(':') && !raw.starts_with('/'))
+            {
+                return false;
+            }
+            raw
+        }
+    };
     if raw == "/dev/null" || raw.eq_ignore_ascii_case("NUL") {
         return false;
     }
@@ -209,4 +296,47 @@ fn resolve_existing_or_lexical(path: &Path) -> PathBuf {
         cur = parent;
     }
     lexical_normalize(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catches_file_uris_response_file_at_syntax_and_toolchain_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_a = tmp.path().join("repo_a");
+        let repo_b = tmp.path().join("repo_b");
+        std::fs::create_dir_all(&repo_a).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
+        let repo_a = canonicalize_clean(&repo_a).unwrap();
+        let repo_b = canonicalize_clean(&repo_b).unwrap();
+        let roots = vec![repo_a.clone()];
+
+        let ext_uri = format!(
+            "file://{}",
+            repo_b
+                .join("data.txt")
+                .display()
+                .to_string()
+                .replace('\\', "/")
+        );
+        assert!(find_external_path_arg(std::slice::from_ref(&ext_uri), &repo_a, &roots).is_some());
+
+        let inside_uri = format!(
+            "file://{}",
+            repo_a
+                .join("README.md")
+                .display()
+                .to_string()
+                .replace('\\', "/")
+        );
+        assert!(find_external_path_arg(&[inside_uri], &repo_a, &roots).is_none());
+
+        let at_arg = format!("@{}", repo_b.join("config.toml").display());
+        assert!(find_external_path_arg(&[at_arg], &repo_a, &roots).is_some());
+
+        let cargo_dir = user_home_dir().join(".cargo");
+        assert!(validate_safe_workspace_dir(&cargo_dir).is_err());
+    }
 }

@@ -3,9 +3,16 @@
 #   powershell -ExecutionPolicy ByPass -c "irm https://github.com/M-Adoo/gemini-unbox/releases/latest/download/install.ps1 | iex"
 
 $ErrorActionPreference = 'Stop'
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$TlsProtocols = [Net.SecurityProtocolType]::Tls12
+if ([Enum]::GetNames([Net.SecurityProtocolType]) -contains 'Tls13') {
+    $TlsProtocols = $TlsProtocols -bor [Net.SecurityProtocolType]::Tls13
+}
+[Net.ServicePointManager]::SecurityProtocol = $TlsProtocols
 
 $Repo = if ($env:GEMINI_UNBOX_REPO) { $env:GEMINI_UNBOX_REPO.Trim() } else { 'M-Adoo/gemini-unbox' }
+if ($Repo -notmatch '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$') {
+    throw "Invalid GEMINI_UNBOX_REPO '$Repo' (expected '<owner>/<repo>')."
+}
 $Version = if ($env:GEMINI_UNBOX_VERSION) { $env:GEMINI_UNBOX_VERSION.Trim() } else { 'latest' }
 
 $RawArch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
@@ -24,6 +31,9 @@ switch -Regex ($RawArch) {
 
 if ($env:GEMINI_UNBOX_RELEASE_BASE_URL) {
     $BaseUrl = $env:GEMINI_UNBOX_RELEASE_BASE_URL.TrimEnd('/')
+    if ($BaseUrl -notmatch '^(https://|file://)') {
+        throw "Refusing insecure GEMINI_UNBOX_RELEASE_BASE_URL '$BaseUrl' (only https:// or file:// is permitted)."
+    }
 } elseif ($Version -eq 'latest') {
     $BaseUrl = "https://github.com/$Repo/releases/latest/download"
 } else {
@@ -56,7 +66,7 @@ try {
         }
     }
 
-    if (-not $ExpectedSha -or $ExpectedSha.Length -ne 64) {
+    if (-not $ExpectedSha -or $ExpectedSha -notmatch '^[0-9a-f]{64}$') {
         throw "Could not find a valid SHA-256 digest for '$Asset' in SHA256SUMS.txt — aborting install."
     }
 

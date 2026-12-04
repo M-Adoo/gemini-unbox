@@ -366,7 +366,7 @@ pub fn run_background_update_tick() -> Result<UpdateTickOutcome, String> {
 
     let current_ver = env!("CARGO_PKG_VERSION").to_string();
     let repo = resolve_github_repo()?;
-    let custom_base = custom_release_base_url();
+    let custom_base = custom_release_base_url()?;
 
     let latest_tag = match resolve_latest_release_tag(&repo, custom_base.as_deref()) {
         Ok(tag) => tag,
@@ -476,7 +476,7 @@ fn execute_release_update(
     let _guard = ProcessFileLock::try_acquire(&update_worker_lock_path());
     let current_ver = env!("CARGO_PKG_VERSION").to_string();
     let repo = resolve_github_repo()?;
-    let custom_base = custom_release_base_url();
+    let custom_base = custom_release_base_url()?;
 
     let target_tag = match &opts.target_tag {
         Some(raw) => normalize_tag(raw)?,
@@ -565,11 +565,22 @@ fn execute_release_update(
     })
 }
 
-fn custom_release_base_url() -> Option<String> {
-    env::var("GEMINI_UNBOX_RELEASE_BASE_URL")
+fn custom_release_base_url() -> Result<Option<String>, String> {
+    let Some(val) = env::var("GEMINI_UNBOX_RELEASE_BASE_URL")
         .ok()
         .map(|s| s.trim().trim_end_matches('/').to_string())
         .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    let lower = val.to_ascii_lowercase();
+    if !lower.starts_with("https://") && !lower.starts_with("file://") {
+        return Err(format!(
+            "refusing insecure GEMINI_UNBOX_RELEASE_BASE_URL '{}' (only https:// or local file:// is permitted)",
+            val
+        ));
+    }
+    Ok(Some(val))
 }
 
 fn perform_staged_update(
@@ -662,7 +673,23 @@ fn resolve_latest_release_tag(repo: &str, custom_base: Option<&str>) -> Result<S
     let cwd = env::temp_dir();
     if let Some(base) = custom_base {
         let latest_url = format!("{}/latest_tag", base);
-        let body = run_curl_silent(&cwd, &["-fsSL", "--max-time", "15", &latest_url], 20)?;
+        let body = if latest_url.to_ascii_lowercase().starts_with("https://") {
+            run_curl_silent(
+                &cwd,
+                &[
+                    "-fsSL",
+                    "--proto",
+                    "=https",
+                    "--tlsv1.2",
+                    "--max-time",
+                    "15",
+                    &latest_url,
+                ],
+                20,
+            )?
+        } else {
+            run_curl_silent(&cwd, &["-fsSL", "--max-time", "15", &latest_url], 20)?
+        };
         return normalize_tag(body.trim());
     }
 
@@ -671,6 +698,9 @@ fn resolve_latest_release_tag(repo: &str, custom_base: Option<&str>) -> Result<S
         &cwd,
         &[
             "-fsSI",
+            "--proto",
+            "=https",
+            "--tlsv1.2",
             "--connect-timeout",
             "10",
             "--max-time",
@@ -688,6 +718,9 @@ fn resolve_latest_release_tag(repo: &str, custom_base: Option<&str>) -> Result<S
         &cwd,
         &[
             "-fsSL",
+            "--proto",
+            "=https",
+            "--tlsv1.2",
             "--connect-timeout",
             "10",
             "--max-time",
@@ -764,17 +797,34 @@ fn fetch_to_file(cwd: &Path, url: &str, dest: &Path) -> Result<(), String> {
     let dest_str = clean_canonical_path(dest.to_path_buf())
         .display()
         .to_string();
-    let args = [
-        "-fsSL",
-        "--connect-timeout",
-        "15",
-        "--max-time",
-        "180",
-        "-o",
-        &dest_str,
-        url,
-    ];
-    run_curl_silent(cwd, &args, 190).map(|_| ())
+    if url.to_ascii_lowercase().starts_with("https://") {
+        let args = [
+            "-fsSL",
+            "--proto",
+            "=https",
+            "--tlsv1.2",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "180",
+            "-o",
+            &dest_str,
+            url,
+        ];
+        run_curl_silent(cwd, &args, 190).map(|_| ())
+    } else {
+        let args = [
+            "-fsSL",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "180",
+            "-o",
+            &dest_str,
+            url,
+        ];
+        run_curl_silent(cwd, &args, 190).map(|_| ())
+    }
 }
 
 #[cfg(test)]

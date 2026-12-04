@@ -91,11 +91,8 @@ impl ActiveExecGuard {
                 started_secs: crate::fs_store::now_unix_secs(),
             };
             let path = active_exec_path();
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
             if let Ok(json) = serde_json::to_string(&rec) {
-                let _ = std::fs::write(&path, json);
+                let _ = crate::fs_store::write_private_bytes_atomic(&path, json.as_bytes());
             }
             Self { pid }
         }
