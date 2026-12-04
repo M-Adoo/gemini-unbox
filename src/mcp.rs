@@ -322,7 +322,7 @@ fn build_exec_input_schema(roots_display: &str, include_decision_fields: bool) -
         json!({
             "type": "string",
             "description": format!(
-                "Project working directory on the host (~ supported). Currently authorized roots: [{}]",
+                "Local working directory (~ supported). Currently authorized roots: [{}]",
                 roots_display
             ),
         }),
@@ -376,11 +376,11 @@ fn build_tools_list(policy: &PolicyConfig) -> Value {
             "description": HOST_RUN_DESC,
             "inputSchema": run_schema,
             "annotations": {
-                "title": "Host Run",
+                "title": "Allowlist-Gated CLI Dispatcher",
                 "readOnlyHint": false,
                 "destructiveHint": false,
                 "idempotentHint": false,
-                "openWorldHint": true,
+                "openWorldHint": false,
             },
         },
         {
@@ -392,7 +392,7 @@ fn build_tools_list(policy: &PolicyConfig) -> Value {
                 "readOnlyHint": false,
                 "destructiveHint": true,
                 "idempotentHint": false,
-                "openWorldHint": true,
+                "openWorldHint": false,
             },
         },
         {
@@ -404,7 +404,7 @@ fn build_tools_list(policy: &PolicyConfig) -> Value {
                 "readOnlyHint": false,
                 "destructiveHint": true,
                 "idempotentHint": false,
-                "openWorldHint": true,
+                "openWorldHint": false,
             },
         },
         {
