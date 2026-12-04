@@ -212,7 +212,8 @@ pub fn shorten_home_path(raw: &str) -> String {
 }
 
 pub fn format_argv_display(argv: &[String]) -> String {
-    argv.iter()
+    let joined = argv
+        .iter()
         .map(|tok| {
             if tok.is_empty() {
                 "\"\"".to_string()
@@ -226,7 +227,14 @@ pub fn format_argv_display(argv: &[String]) -> String {
             }
         })
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" ");
+    let count = joined.chars().count();
+    if count > 512 {
+        let head: String = joined.chars().take(500).collect();
+        format!("{}… ({} chars)", head, count)
+    } else {
+        joined
+    }
 }
 
 /// Prompt the user via the native bottom-docked draggable 3-button panel.
@@ -650,9 +658,10 @@ mod macos_ui {
         gem_rect: NSRect,
         above_rects: &[NSRect],
     ) -> bool {
+        let gem_area = (gem_rect.size.width * gem_rect.size.height).max(1.0);
         for r in above_rects {
             if intersection_area(*r, panel_rect) > 16.0
-                || intersection_area(*r, gem_rect) > 12_000.0
+                || intersection_area(*r, gem_rect) > gem_area * 0.55
             {
                 return true;
             }

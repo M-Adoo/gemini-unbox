@@ -11,8 +11,6 @@ jobs:
   build:
     name: Build Release (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
-    permissions:
-      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -58,9 +56,47 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: Copy-Item "target\${{ matrix.target }}\release\gemini-unbox.exe" "${{ matrix.asset }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.target }}
+          path: ${{ matrix.asset }}
+          if-no-files-found: error
+
+  github-release:
+    name: Publish GitHub Release & SHA256SUMS
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bin-*
+          merge-multiple: true
+          path: dist
+      - name: Generate SHA256SUMS.txt and stage standalone installers
+        run: |
+          chmod +x dist/gemini-unbox-aarch64-apple-darwin
+          (
+            cd dist
+            sha256sum \
+              gemini-unbox-aarch64-apple-darwin \
+              gemini-unbox-x86_64-pc-windows-msvc.exe \
+              gemini-unbox-aarch64-pc-windows-msvc.exe \
+              > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+          if [ -f install.sh ]; then
+            cp install.sh dist/
+            chmod +x dist/install.sh
+          fi
+          if [ -f install.ps1 ]; then
+            cp install.ps1 dist/
+          fi
       - uses: softprops/action-gh-release@v2
         with:
-          files: ${{ matrix.asset }}
+          files: dist/*
           generate_release_notes: true
 
   publish:

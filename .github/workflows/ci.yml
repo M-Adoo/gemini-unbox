@@ -33,3 +33,21 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --locked
+      - name: Validate install.sh syntax
+        if: runner.os == 'macOS'
+        run: |
+          if [ -f install.sh ]; then
+            sh -n install.sh
+          fi
+      - name: Validate install.ps1 syntax
+        shell: pwsh
+        run: |
+          if (Test-Path "$PWD/install.ps1") {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile("$PWD/install.ps1", [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error $_.ToString() }
+              exit 1
+            }
+          }

@@ -1,6 +1,6 @@
 [package]
 name = "gemini-unbox"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.85"
 description = "Break Gemini App out of its sandbox on macOS & Windows — zero-dependency Rust MCP host runner with a Gemini-anchored native approval bar"

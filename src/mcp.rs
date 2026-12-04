@@ -26,6 +26,18 @@ const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const SERVER_INSTRUCTIONS: &str = "gemini-unbox executes CLI commands, build/test workflows, system utilities, and network operations on the real macOS/Windows host (real $HOME/USERPROFILE, full toolchain PATH, live OS Keychain/SSH credentials, and live network) instead of Gemini App's restricted sandbox. Zero-assumption policy: no directories or commands are pre-authorized without user consent. Send host commands one at a time to host_run(argv, cwd). If already authorized in allowlist.json, host_run executes immediately with 0 popups; otherwise gemini-unbox opens a compact, draggable approval bar anchored to Gemini App (Allow Once / Always Allow / Cancel) and returns the execution result in a single step.";
 
 pub fn run_stdio_server(policy: PolicyConfig) {
+    let (install_dir, _) = crate::installer::default_install_dir();
+    crate::installer::cleanup_stale_old_binaries(&install_dir);
+
+    #[cfg(target_os = "macos")]
+    thread::spawn(|| {
+        if let Some((_, daemon_ver)) = crate::runner::ping_daemon()
+            && daemon_ver != SERVER_VERSION
+        {
+            let _ = crate::runner::reload_running_daemon();
+        }
+    });
+
     let stdin = io::stdin();
     let writer = Arc::new(Mutex::new(io::BufWriter::new(io::stdout())));
 

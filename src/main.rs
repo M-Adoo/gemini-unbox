@@ -1,18 +1,26 @@
 mod dialog;
 mod env_bridge;
 mod exec;
+mod installer;
 mod json;
 mod mcp;
 mod policy;
 mod runner;
+mod sha256;
+mod update;
 
 use env_bridge::{EnvBridge, default_env_bridge_path, mask_secret};
-use policy::{PolicyConfig, clean_canonical_path, expand_tilde, user_home_dir};
+use installer::{
+    cleanup_stale_old_binaries, default_install_dir, install_binary_atomically,
+    installed_binary_name,
+};
+use policy::{PolicyConfig, clean_canonical_path, expand_tilde};
 use std::env;
 use std::fs;
 use std::io::{self, IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use update::UpdateOptions;
 
 const RECOMMENDED_DESCRIPTION: &str = "Run any CLI command, dev/system tool, or network task on the real host (full PATH & credentials) instead of the built-in sandbox. Entry point: host_run(argv, cwd) [destructiveHint=false].";
 
@@ -45,6 +53,7 @@ enum Subcommand {
     RunnerDaemon,
     PromptDialog,
     Install,
+    Update(UpdateOptions),
     Uninstall,
     Setup,
     CopyDesc,
@@ -58,6 +67,9 @@ enum Subcommand {
 }
 
 fn main() {
+    let (install_dir, _) = default_install_dir();
+    cleanup_stale_old_binaries(&install_dir);
+
     let raw_args: Vec<String> = env::args().skip(1).collect();
     let (cli_roots, cli_allowlist, subcmd) = match parse_cli(&raw_args) {
         Ok(v) => v,
@@ -98,6 +110,12 @@ fn main() {
         Subcommand::Install => {
             if let Err(e) = cmd_install(&policy, &cli_roots) {
                 eprintln!("Install failed: {}", e);
+                std::process::exit(1);
+            }
+        }
+        Subcommand::Update(opts) => {
+            if let Err(e) = update::run_update(&opts) {
+                eprintln!("Update failed: {}", e);
                 std::process::exit(1);
             }
         }
@@ -258,6 +276,10 @@ fn parse_cli(args: &[String]) -> Result<(Vec<PathBuf>, Option<PathBuf>, Subcomma
                 parse_trailing_flags(&args[i + 1..], &mut roots, &mut allowlist_path)?;
                 return Ok((roots, allowlist_path, Subcommand::Install));
             }
+            "update" | "upgrade" | "self-update" => {
+                let opts = parse_update_args(&args[i + 1..])?;
+                return Ok((roots, allowlist_path, Subcommand::Update(opts)));
+            }
             "uninstall" => {
                 return Ok((roots, allowlist_path, Subcommand::Uninstall));
             }
@@ -355,6 +377,49 @@ fn parse_cli(args: &[String]) -> Result<(Vec<PathBuf>, Option<PathBuf>, Subcomma
     }
 
     Ok((roots, allowlist_path, Subcommand::RunServer { force_stdio }))
+}
+
+fn parse_update_args(tail: &[String]) -> Result<UpdateOptions, String> {
+    let mut opts = UpdateOptions::default();
+    let mut i = 0;
+    while i < tail.len() {
+        match tail[i].as_str() {
+            "--check" | "-c" => {
+                opts.check_only = true;
+                i += 1;
+            }
+            "--force" | "-f" => {
+                opts.force = true;
+                i += 1;
+            }
+            "--tag" | "--target-version" => {
+                let val = tail
+                    .get(i + 1)
+                    .ok_or_else(|| "missing version tag after --tag (e.g. v0.1.1)".to_string())?;
+                opts.target_tag = Some(val.clone());
+                i += 2;
+            }
+            arg if arg.starts_with("--tag=") => {
+                let val = &arg["--tag=".len()..];
+                if val.trim().is_empty() {
+                    return Err("empty tag in --tag=<vX.Y.Z>".to_string());
+                }
+                opts.target_tag = Some(val.to_string());
+                i += 1;
+            }
+            arg if !arg.starts_with('-') && opts.target_tag.is_none() => {
+                opts.target_tag = Some(arg.to_string());
+                i += 1;
+            }
+            other => {
+                return Err(format!(
+                    "unexpected option '{}' (usage: gemini-unbox update [--check] [--force] [--tag <vX.Y.Z>])",
+                    other
+                ));
+            }
+        }
+    }
+    Ok(opts)
 }
 
 fn parse_env_args(tail: &[String]) -> Result<EnvAction, String> {
@@ -482,63 +547,9 @@ fn current_binary_display() -> String {
 
 fn cmd_install(policy: &PolicyConfig, cli_roots: &[PathBuf]) -> Result<(), String> {
     let src = current_binary_path()?;
-    let custom_install_dir = env::var_os("GEMINI_UNBOX_INSTALL_DIR").filter(|s| !s.is_empty());
-    let install_dir = custom_install_dir
-        .clone()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| user_home_dir().join(".local").join("bin"));
-
-    fs::create_dir_all(&install_dir).map_err(|e| {
-        format!(
-            "failed to create install directory '{}': {}",
-            install_dir.display(),
-            e
-        )
-    })?;
-
-    #[cfg(windows)]
-    let bin_name = "gemini-unbox.exe";
-    #[cfg(not(windows))]
-    let bin_name = "gemini-unbox";
-
-    let dest = install_dir.join(bin_name);
-    if !same_file_path(&src, &dest) {
-        let tmp_dest = install_dir.join(format!("{}.tmp", bin_name));
-        fs::copy(&src, &tmp_dest).map_err(|e| {
-            format!(
-                "failed to copy binary from '{}' to '{}': {}",
-                src.display(),
-                dest.display(),
-                e
-            )
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&tmp_dest, fs::Permissions::from_mode(0o755));
-        }
-        #[cfg(windows)]
-        if dest.exists() {
-            let _ = fs::remove_file(&dest);
-        }
-        fs::rename(&tmp_dest, &dest).map_err(|e| {
-            format!(
-                "failed to finalize installed binary '{}': {}",
-                dest.display(),
-                e
-            )
-        })?;
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let _ = Command::new("/usr/bin/xattr")
-            .args(["-d", "com.apple.quarantine"])
-            .arg(&dest)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
+    let (install_dir, is_custom_dir) = default_install_dir();
+    let dest = install_dir.join(installed_binary_name());
+    let final_dest = install_binary_atomically(&src, &dest)?;
 
     for r in cli_roots {
         if r.is_dir() {
@@ -546,13 +557,10 @@ fn cmd_install(policy: &PolicyConfig, cli_roots: &[PathBuf]) -> Result<(), Strin
         }
     }
 
-    let final_dest = fs::canonicalize(&dest)
-        .map(clean_canonical_path)
-        .unwrap_or(dest);
     println!("Installed binary to stable path: {}", final_dest.display());
 
     #[cfg(target_os = "macos")]
-    if custom_install_dir.is_none() {
+    if !is_custom_dir {
         match runner::install_launch_agent(&final_dest) {
             Ok(session) => println!(
                 "Registered macOS Aqua LaunchAgent ({}) -> session: {} (live Keychain & HUD panel ready!)",
@@ -562,6 +570,8 @@ fn cmd_install(policy: &PolicyConfig, cli_roots: &[PathBuf]) -> Result<(), Strin
             Err(e) => eprintln!("Warning: could not register macOS LaunchAgent ({})", e),
         }
     }
+    #[cfg(not(target_os = "macos"))]
+    let _ = is_custom_dir;
 
     cmd_setup(policy, &[], Some(&final_dest.display().to_string()))?;
     print_toolchain_and_session_diagnostics();
@@ -578,16 +588,9 @@ fn cmd_uninstall() -> Result<(), String> {
         );
     }
 
-    #[cfg(windows)]
-    let bin_path = user_home_dir()
-        .join(".local")
-        .join("bin")
-        .join("gemini-unbox.exe");
-    #[cfg(not(windows))]
-    let bin_path = user_home_dir()
-        .join(".local")
-        .join("bin")
-        .join("gemini-unbox");
+    let (install_dir, _) = default_install_dir();
+    cleanup_stale_old_binaries(&install_dir);
+    let bin_path = install_dir.join(installed_binary_name());
 
     if bin_path.exists() {
         fs::remove_file(&bin_path)
@@ -745,13 +748,6 @@ fn cmd_root(policy: &PolicyConfig, action: RootAction) -> Result<(), String> {
     }
 }
 
-fn same_file_path(a: &Path, b: &Path) -> bool {
-    match (fs::canonicalize(a), fs::canonicalize(b)) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => a == b,
-    }
-}
-
 fn try_copy_to_clipboard(text: &str) -> bool {
     #[cfg(target_os = "macos")]
     let mut cmd = Command::new("/usr/bin/pbcopy");
@@ -788,6 +784,9 @@ fn print_interactive_welcome(policy: &PolicyConfig, cli_roots: &[PathBuf]) {
     println!("To install or manage gemini-unbox from your terminal:\n");
     println!(
         "  gemini-unbox install            Install to ~/.local/bin, start Aqua runner & copy Command"
+    );
+    println!(
+        "  gemini-unbox update [--check]   Verify SHA-256 and self-update from GitHub Releases"
     );
     println!("  gemini-unbox root add ~/Work    Authorize a workspace folder dynamically");
     println!("  gemini-unbox env set K V        Configure proxy or custom CLI env (--for <prog>)");
@@ -888,6 +887,11 @@ fn cmd_doctor(policy: &PolicyConfig) {
         env!("CARGO_PKG_VERSION")
     );
     println!("Binary        : {}", current_binary_display());
+    if let Ok(exe) = current_binary_path()
+        && let Ok(digest) = sha256::sha256_file_hex(&exe)
+    {
+        println!("Binary SHA256 : {}", digest);
+    }
     println!("Allowlist file: {}", policy.allowlist_path.display());
     match policy.load_saved_config() {
         Ok(cfg) => println!(
@@ -990,6 +994,7 @@ fn print_help() {
          USAGE:\n  \
            gemini-unbox [--root <DIR>...] [--allowlist <FILE>]          (MCP stdio server mode)\n  \
            gemini-unbox install [--root <DIR>...]                       (Self-install, start Aqua runner & copy Command)\n  \
+           gemini-unbox update [--check] [--force] [--tag <vX.Y.Z>]     (Verify SHA-256 & self-update from GitHub Releases)\n  \
            gemini-unbox uninstall                                       (Remove binary and macOS LaunchAgent)\n  \
            gemini-unbox root [list | add <DIR> | remove <DIR>]          (Manage workspace folders dynamically)\n  \
            gemini-unbox allow [--exact] <program> [args...]             (Add a prefix or exact command rule)\n  \
@@ -1009,7 +1014,40 @@ fn print_help() {
          ENVIRONMENT VARIABLES (Optional):\n  \
            GEMINI_UNBOX_ALLOWED_ROOTS   Path-list of workspace roots (':' on macOS, ';' on Windows)\n  \
            GEMINI_UNBOX_ALLOWLIST_PATH  Custom allowlist JSON path\n  \
-           GEMINI_UNBOX_ENV_PATH        Custom env overrides JSON path",
+           GEMINI_UNBOX_ENV_PATH        Custom env overrides JSON path\n  \
+           GEMINI_UNBOX_INSTALL_DIR     Custom install directory (default: ~/.local/bin)",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vec_s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn parse_cli_accepts_update_and_aliases() {
+        let (_, _, cmd) = parse_cli(&vec_s(&["update", "--check"])).unwrap();
+        match cmd {
+            Subcommand::Update(opts) => {
+                assert!(opts.check_only);
+                assert!(!opts.force);
+                assert!(opts.target_tag.is_none());
+            }
+            _ => panic!("expected Subcommand::Update"),
+        }
+
+        let (_, _, cmd2) = parse_cli(&vec_s(&["upgrade", "--force", "v0.2.0"])).unwrap();
+        match cmd2 {
+            Subcommand::Update(opts) => {
+                assert!(!opts.check_only);
+                assert!(opts.force);
+                assert_eq!(opts.target_tag.as_deref(), Some("v0.2.0"));
+            }
+            _ => panic!("expected Subcommand::Update"),
+        }
+    }
 }

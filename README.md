@@ -108,7 +108,14 @@ Open **Gemini App → Settings / Connected Apps → `+ Custom` → `Local MCP`**
 | **Args** | *(leave **empty**!)* |
 | **Sandbox** | **Off** *(if prompted, leave Sandbox off so host network, Keychain, and toolchains work)* |
 
-> **Set Up Once, Upgrade Anytime**: Gemini Desktop App Local MCP entries cannot be edited after creation. Keeping `Command` at `~/.local/bin/gemini-unbox` and `Args` empty means future binary upgrades (`gemini-unbox install`), environment overrides (`env.json`), and folder/command rules (`allowlist.json`) all take effect live without ever deleting or recreating the MCP entry. Open a **New Chat** after clicking **Connect**.
+> **Set Up Once, Upgrade Anytime**: Gemini Desktop App Local MCP entries cannot be edited after creation. Keeping `Command` at `~/.local/bin/gemini-unbox` and `Args` empty means future self-updates (`gemini-unbox update`), environment overrides (`env.json`), and folder/command rules (`allowlist.json`) all take effect live without ever deleting or recreating the MCP entry. Open a **New Chat** after clicking **Connect**.
+
+### 3. Upgrade Anytime
+
+```bash
+gemini-unbox update --check   # Check if a newer GitHub Release is available
+gemini-unbox update           # Verify SHA-256, hot-swap ~/.local/bin binary & reload macOS Aqua runner
+```
 
 ## For AI Agents: Tool Contract & Execution Guide
 
@@ -135,6 +142,7 @@ Open **Gemini App → Settings / Connected Apps → `+ Custom` → `Local MCP`**
 
 ```bash
 gemini-unbox install                   # Install to ~/.local/bin, start/reload macOS Aqua runner & copy Command path
+gemini-unbox update [--check]          # Verify SHA-256 and self-update binary from GitHub Releases
 gemini-unbox uninstall                 # Remove binary and macOS LaunchAgent cleanly
 gemini-unbox doctor                    # Diagnose authorized roots, Aqua session runner & discovered host CLIs
 gemini-unbox list                      # Show authorized workspace folders, prefix rules & exact rules
