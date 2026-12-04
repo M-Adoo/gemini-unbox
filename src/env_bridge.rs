@@ -1,26 +1,28 @@
-//! Secure host environment & OS Keychain credential bridge (`env.json`).
+//! Layer 1: Secure host environment override store (`env.json`).
 //!
-//! Why this exists:
-//! On macOS, GUI apps like Gemini Desktop spawn Local MCP servers inside an isolated
-//! background SecuritySession where `login.keychain-db` is locked (`errSecInteractionNotAllowed`),
-//! breaking Keychain-backed CLIs such as `gh` (`HTTP 401`) and omitting shell-profile env vars
-//! such as `KUBECONFIG`, `AWS_PROFILE`, or proxy settings.
-//!
-//! Security model:
-//! 1. Stored at `~/.config/gemini-unbox/env.json` (created atomically with `0600` owner-only
-//!    permissions on Unix, outside workspace `allowed_roots`).
-//! 2. Supports **command-scoped secrets** (`scoped_env`): e.g. `GH_TOKEN` bridged via
-//!    `gemini-unbox auth sync` is injected **only** when `argv[0]` is `gh`, never leaking to
-//!    `cargo`, `npm`, `python`, `curl`, or build scripts.
-//! 3. Secret values are never printed by `env list`, `doctor`, or any MCP tool response.
+//! Stored atomically with `0600` owner-only permissions inside `paths::config_dir()`.
+//! Supports command-scoped variables (`--for <program>`) so tokens never leak across binaries.
 
-use crate::json::{self, JsonValue};
-use crate::policy::{normalize_program_name, user_home_dir};
+use crate::fs_store::{read_json_strict, with_exclusive_lock, write_json_atomic};
+use crate::paths::config_dir;
+use crate::policy::normalize_program_name;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::env;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
 use std::path::{Path, PathBuf};
+
+fn default_version() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct EnvBridgeDoc {
+    #[serde(default = "default_version")]
+    version: u32,
+    #[serde(default)]
+    global_env: BTreeMap<String, String>,
+    #[serde(default)]
+    scoped_env: BTreeMap<String, BTreeMap<String, String>>,
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct EnvBridge {
@@ -29,17 +31,7 @@ pub struct EnvBridge {
 }
 
 pub fn default_env_bridge_path() -> PathBuf {
-    if let Some(custom) = env::var_os("GEMINI_UNBOX_ENV_PATH").filter(|s| !s.is_empty()) {
-        return PathBuf::from(custom);
-    }
-    let home = user_home_dir();
-    #[cfg(windows)]
-    {
-        if let Some(appdata) = env::var_os("APPDATA").filter(|s| !s.is_empty()) {
-            return PathBuf::from(appdata).join("gemini-unbox").join("env.json");
-        }
-    }
-    home.join(".config").join("gemini-unbox").join("env.json")
+    config_dir().join("env.json")
 }
 
 impl EnvBridge {
@@ -47,98 +39,37 @@ impl EnvBridge {
         if !path.exists() {
             return Ok(Self::default());
         }
-        let raw = fs::read_to_string(path)
-            .map_err(|e| format!("failed to read env bridge '{}': {}", path.display(), e))?;
-        let parsed = json::parse(&raw)
-            .map_err(|e| format!("invalid JSON in '{}': {}", path.display(), e))?;
-
-        let mut bridge = Self::default();
-
-        if let Some(JsonValue::Object(entries)) = parsed.get("global_env") {
-            for (k, v) in entries {
-                if let Some(s) = v.as_str() {
-                    bridge.global_env.insert(k.clone(), s.to_string());
-                }
+        let raw_doc: EnvBridgeDoc = read_json_strict(path)?;
+        let mut scoped_env: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        for (prog, vars) in raw_doc.scoped_env {
+            let norm = normalize_program_name(&prog);
+            if !norm.is_empty() && !vars.is_empty() {
+                scoped_env.entry(norm).or_default().extend(vars);
             }
         }
-
-        if let Some(JsonValue::Object(programs)) = parsed.get("scoped_env") {
-            for (prog, vars_val) in programs {
-                if let JsonValue::Object(vars) = vars_val {
-                    let norm = normalize_program_name(prog);
-                    let map = bridge.scoped_env.entry(norm).or_default();
-                    for (k, v) in vars {
-                        if let Some(s) = v.as_str() {
-                            map.insert(k.clone(), s.to_string());
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(bridge)
+        Ok(Self {
+            global_env: raw_doc.global_env,
+            scoped_env,
+        })
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| {
-                format!(
-                    "failed to create config directory '{}': {}",
-                    parent.display(),
-                    e
-                )
-            })?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-            }
-        }
-
-        let global_obj = JsonValue::Object(
-            self.global_env
-                .iter()
-                .map(|(k, v)| (k.clone(), JsonValue::str(v)))
-                .collect(),
-        );
-
-        let scoped_obj = JsonValue::Object(
-            self.scoped_env
-                .iter()
-                .filter(|(_, m)| !m.is_empty())
-                .map(|(prog, vars)| {
-                    let inner = JsonValue::Object(
-                        vars.iter()
-                            .map(|(k, v)| (k.clone(), JsonValue::str(v)))
-                            .collect(),
-                    );
-                    (prog.clone(), inner)
-                })
-                .collect(),
-        );
-
-        let doc = JsonValue::obj(vec![
-            ("version", JsonValue::Int(1)),
-            ("global_env", global_obj),
-            ("scoped_env", scoped_obj),
-        ]);
-        let serialized = doc.to_json_pretty();
-
-        let tmp_path = path.with_extension("json.tmp");
-        write_owner_only_file(&tmp_path, serialized.as_bytes())?;
-
-        #[cfg(windows)]
-        if path.exists() {
-            let _ = fs::remove_file(path);
-        }
-        fs::rename(&tmp_path, path)
-            .map_err(|e| format!("failed to finalize '{}': {}", path.display(), e))?;
-        Ok(())
+        let clean_scoped: BTreeMap<String, BTreeMap<String, String>> = self
+            .scoped_env
+            .iter()
+            .filter(|(_, m)| !m.is_empty())
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let doc = EnvBridgeDoc {
+            version: 1,
+            global_env: self.global_env.clone(),
+            scoped_env: clean_scoped,
+        };
+        with_exclusive_lock(path, || write_json_atomic(path, &doc, true))
     }
 
-    /// Compute the exact `(key, value)` environment pairs to inject for a given `argv[0]`.
     pub fn env_for_program(&self, raw_program: &str) -> Vec<(String, String)> {
-        let mut merged: BTreeMap<String, String> = self.global_env.clone();
+        let mut merged = self.global_env.clone();
         let prog_norm = normalize_program_name(raw_program);
         if let Some(scoped) = self.scoped_env.get(&prog_norm) {
             for (k, v) in scoped {
@@ -209,27 +140,6 @@ fn validate_env_key(key: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn write_owner_only_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts
-        .open(path)
-        .map_err(|e| format!("failed to open '{}' for writing: {}", path.display(), e))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
-    }
-    file.write_all(bytes)
-        .and_then(|_| file.flush())
-        .map_err(|e| format!("failed writing '{}': {}", path.display(), e))
-}
-
 pub fn mask_secret(val: &str) -> String {
     let chars: Vec<char> = val.chars().collect();
     if chars.len() <= 8 {
@@ -243,11 +153,12 @@ pub fn mask_secret(val: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn scoped_env_never_leaks_to_other_programs() {
-        let tmp = env::temp_dir().join(format!("gemini_unbox_env_{}.json", std::process::id()));
-        let _ = fs::remove_file(&tmp);
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("env.json");
 
         let mut bridge = EnvBridge::default();
         bridge.set_var("AWS_PROFILE", "dev-account", None).unwrap();
@@ -264,25 +175,19 @@ mod tests {
         }
 
         let loaded = EnvBridge::load(&tmp).unwrap();
-
-        // 'gh' (and 'gh.exe') receives both global_env and GH_TOKEN:
         let gh_vars = loaded.env_for_program("gh.exe");
         assert!(gh_vars.iter().any(|(k, _)| k == "GH_TOKEN"));
         assert!(gh_vars.iter().any(|(k, _)| k == "AWS_PROFILE"));
 
-        // 'cargo' / 'npm' / 'python3' only see global_env, NEVER GH_TOKEN!
         let cargo_vars = loaded.env_for_program("cargo");
         assert!(!cargo_vars.iter().any(|(k, _)| k == "GH_TOKEN"));
         assert!(cargo_vars.iter().any(|(k, _)| k == "AWS_PROFILE"));
 
-        // Dangerous loader variables are blocked:
         assert!(
             loaded
                 .clone()
                 .set_var("DYLD_INSERT_LIBRARIES", "/tmp/x.dylib", None)
                 .is_err()
         );
-
-        let _ = fs::remove_file(&tmp);
     }
 }

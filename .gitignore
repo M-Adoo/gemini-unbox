@@ -1,2 +1,8 @@
 /target
 .DS_Store
+*.old.exe
+*.old.*.exe
+*.tmp
+*.tmp.*
+.idea/
+.vscode/

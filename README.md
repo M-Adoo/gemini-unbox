@@ -5,11 +5,11 @@
 [![Release](https://img.shields.io/github/v/release/M-Adoo/gemini-unbox.svg)](https://github.com/M-Adoo/gemini-unbox/releases/latest)
 [![License: MIT](https://img.shields.io/crates/l/gemini-unbox.svg)](LICENSE)
 
-**Unbox Gemini Desktop App on macOS & Windows — turn your generous Gemini Pro / Ultra quota into a real local coding & ops agent.**
+**Host CLI, toolchain & credential runner for Gemini Desktop App on macOS & Windows — turn your Gemini Pro / Ultra quota into a real local coding & ops agent.**
 
-Gemini Desktop App gives you massive frontier-model usage, but its built-in shell runs trapped inside an isolated sandbox (virtual `$HOME`, blocked network, broken SSH / `gh` Keychain auth, and missing Homebrew / Cargo / Scoop / `mise` / `uv` toolchains). Meanwhile, generic `bash` / `cmd` MCP wrappers require Node.js or Python, expose wide-open shell injection surfaces, and fail on macOS Keychain (`401` / `errSecInteractionNotAllowed`).
+Gemini Desktop App gives you generous frontier-model usage, but its built-in shell runs inside an isolated environment (virtual `$HOME`, blocked network, unavailable SSH / `gh` Keychain auth, and missing Homebrew / Cargo / Scoop / `mise` / `uv` toolchains). Meanwhile, generic `bash` / `cmd` MCP wrappers require Node.js or Python runtimes, expose wide-open shell injection surfaces, and fail on macOS Keychain (`401` / `errSecInteractionNotAllowed`).
 
-`gemini-unbox` is a **zero-dependency, ~570 KB single-binary Rust MCP server** built specifically for **Gemini Desktop App** on **macOS Apple Silicon (macOS 15+)** and **Windows (x64 & ARM64)**. It bridges Gemini to your real host toolchains, credentials, and network — pairing **1-popup-max progressive native confirmation** with a **quiet, draggable bottom-right Companion Capsule (`◆ Unbox`)**.
+`gemini-unbox` is a **lightweight (~800 KB), single-binary native Rust MCP server** built specifically for **Gemini Desktop App** on **macOS Apple Silicon (macOS 15+)** and **Windows (x64 & ARM64)**. It connects Gemini to your real host toolchains, credentials, and network — pairing **1-popup-max progressive native confirmation** with a **quiet, draggable bottom-right Companion Capsule (`◆ Unbox`)**.
 
 ## Install & Configure with One Agent Prompt
 
@@ -48,18 +48,19 @@ Inspect my `gemini-unbox` configuration with `host_allowlist`, then run `git --v
 | Default directory/command assumptions | Sandboxed | Wide-open or arbitrary blacklists | **Zero assumptions (`allowed_roots = []`, `allowed_prefixes = []`)** |
 | Async confirmation & zero-popup allowlist | Per-call network prompt | Custom modals hit 30s RPC timeouts | **1-popup-max native card + progressive `Always Allow` history** |
 | Shell & script interpreter safety (`sh`, `python`, `node`, `npx`) | Unscoped | Can be permanently allowlisted by mistake | **Strictly one-time-only (`Always Allow` disabled automatically)** |
-| Runtime footprint | Built-in | Node.js (`npx`) or Python (`uvx`) | **0 dependencies (~570 KB native binary)** |
+| Runtime footprint | Built-in | Node.js (`npx`) or Python (`uvx`) | **Single ~800 KB native Rust binary (no external runtime)** |
 
 ### Signature UX & Security Highlights
 
 - **1-Popup-Max Progressive Confirmation (Zero RPC Timeouts)**:
-  - **1st time (`prior_allow_count == 0`)**: Routes directly to Gemini Desktop App's native `Run Host Exec?` card (`Cancel` / `Allow`) — **no `ask_question`, 1 click total**.
-  - **Repeat runs (`prior_allow_count >= 1` in `history.json`)**: Presents a single `ask_question` card adding **`始终允许 <rule>（已 Allow N 次）`** alongside `允许本次` and `取消`, then resumes via `host_run` (`destructiveHint: false`) so you are **never prompted twice**.
-- **Quiet, Draggable Bottom-Right Companion Capsule (`◆ Unbox`)**: Docked above Gemini's input bar on both **macOS** and **Windows** (with drag-to-move position memory in `ui.json` and automatic hiding when Gemini is covered). Stays quietly collapsed until clicked to promote recent commands (`[+ 允许]`), revoke active rules (`[×]`), or manage workspace folders (`[+ 目录]`).
-- **Structural Guardrails, Not Guesswork**:
+  - **1st time (`prior_allow_count == 0`)**: Routes directly to Gemini Desktop App's native `Run Host Exec?` card (`Cancel` / `Allow`) with zero extra disk writes — **no `ask_question`, 1 click total**.
+  - **Repeat runs (`prior_allow_count >= 1` in `history.json`)**: Presents a single `ask_question` card adding **`始终允许 <rule>（已 Allow N 次）`** alongside `允许本次` and `取消`, then resumes via `host_run` (`destructiveHint: false`) with a SHA-256-bound one-time approval ticket so you are **never prompted twice**.
+- **Quiet, Draggable Bottom-Right Companion Capsule (`◆ Unbox`)**: Docked above Gemini's input bar on both **macOS** (`objc2` non-activating `NSPanel`) and **Windows** (`windows-sys` Per-Monitor v2 High-DPI `WS_EX_NOACTIVATE`), with drag-to-move position memory in `ui.json`, automatic occlusion hiding, a header **`自动更新`** toggle switch, recent command promotion (`[+ 允许]`), active rule revocation (`[×]`), and native directory selection (`[+ 目录]`).
+- **Structural Guardrails & Atomic Persistence**:
   - **One-time-only scripts & shells**: Invocations starting with shells (`sh`, `bash`, `zsh`, `cmd`, `pwsh`, `wsl`), script interpreters (`python`, `node`, `deno`, `bun`, `ruby`, `perl`, `php`, `osascript`), dynamic runners (`npx`, `uvx`, `uv run`, `pnpm dlx`, `env`, `sudo`), or local script files (`./*`, `*.sh`, `*.py`, `*.js`) never offer permanent `Always Allow`.
-  - **Protected credential & OS paths**: Broad roots (`/`, `$HOME`, `/Users`) and sensitive directories (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.config`, `~/Library`, `%APPDATA%`, `%SystemRoot%`) are hard-blocked as workspaces (`CWD_FORBIDDEN`), preventing any tool call from tampering with `~/.config/gemini-unbox/allowlist.json`.
-  - **External path escape detection**: Even if `rg *` or `cp *` is saved in `allowlist.json`, passing an argument outside your authorized workspace roots (such as `../other-repo` or `~/.ssh`) requires explicit confirmation.
+  - **Protected credential & OS paths**: Broad roots (`/`, `$HOME`, `/Users`) and sensitive directories (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.config`, `~/Library`, `%APPDATA%`, `%SystemRoot%`) are hard-blocked as workspaces (`CWD_FORBIDDEN`), preventing any tool call from tampering with `~/.config/gemini-unbox/`.
+  - **External path & symlink escape detection**: Even if `rg *` or `git *` is saved in `allowlist.json`, standalone path arguments, `--flag=path` / attached short flags (`-C../other`), and relative symlinks resolving outside `allowed_roots` require explicit confirmation.
+  - **Cross-process file locking**: All state files (`allowlist.json`, `history.json`, `tickets.json`, `update.json`, `ui.json`, `env.json`) use `fd-lock` + `tempfile` atomic persistence (`0600` on Unix) to prevent concurrent write races.
 
 ## Manual Setup (Under 60 Seconds)
 
@@ -105,7 +106,7 @@ Open **Gemini App → Settings / Connected Apps → `+ Custom` → `Local MCP`**
 | Field | Value |
 | :--- | :--- |
 | **Server Name** | `gemini-unbox` |
-| **Description** | `Execute CLI commands, builds, installs, git/gh ops, and network tasks directly on the real host (full PATH, Keychain & SSH) instead of the sandbox or asking the user to run commands in Terminal. Call host_run(argv, cwd) first: if allowlisted it runs with 0 prompts; if native_mcp_card, call host_exec directly (no ask_question); if ask_question_progressive, ask via ask_question then resume host_run.` *(copyable via `gemini-unbox copy-desc`)* |
+| **Description** | `Execute CLI commands, builds, installs, git/gh ops, and network tasks directly on the real host (full PATH, Keychain & SSH) instead of the sandbox or asking the user to run commands in Terminal. Call host_run(argv, cwd) first: if allowlisted it runs with 0 prompts; if native_mcp_card, call host_exec directly (no ask_question); if ask_question_progressive, ask via ask_question then resume host_run. Check host_allowlist for version & auto-update status.` *(copyable via `gemini-unbox copy-desc`)* |
 | **Command** | Full absolute path printed & copied to clipboard by `gemini-unbox install` — e.g. `/Users/<you>/.local/bin/gemini-unbox` or `C:\Users\<you>\.local\bin\gemini-unbox.exe` |
 | **Args** | *(leave **empty**!)* |
 | **Sandbox** | **Off** *(if prompted, leave Sandbox off so host network, Keychain, and toolchains work)* |
@@ -116,15 +117,15 @@ Open **Gemini App → Settings / Connected Apps → `+ Custom` → `Local MCP`**
 
 By default, `gemini-unbox` keeps **auto-update OFF** and performs a lightweight, non-blocking release check **every 12 hours** (`~/.config/gemini-unbox/update.json`):
 - **Default check-only notifications (`auto-update: off`)**: When a new GitHub Release is published, `gemini-unbox` notifies you in two ways without modifying your binary:
-  1. Lights up a **reminder dot (`●`)** on the bottom-right `◆ Unbox` capsule and shows a 1-click **`[立即更新]`** prompt inside the expanded console.
-  2. Sends a one-time, non-intrusive native OS notification (macOS Notification Center / Windows Toast).
-- **Opt-in automatic updates (`auto-update: on`)**: Flip the **`自动更新`** toggle switch directly inside the `◆ Unbox` capsule header, or configure via CLI:
+  1. Lights up a **coral reminder dot (`●`)** on the bottom-right `◆ Unbox` capsule and shows a 1-click **`[立即更新]`** banner inside the expanded console.
+  2. Displays a one-time-per-version, **focus-preserving native desktop toast banner** (`NonActivatingPanel` on macOS, `WS_EX_NOACTIVATE` on Windows) with 1-click **`[更新]`** and **`[×]`** controls — never stealing keyboard focus or requiring macOS `Script Editor` notification permissions.
+- **Opt-in automatic updates (`auto-update: on`)**: Flip the sliding **`自动更新`** toggle switch directly inside the `◆ Unbox` capsule header, or configure via CLI:
 
 ```bash
 gemini-unbox update --check        # Check immediately if a newer GitHub Release is available
 gemini-unbox update                # Verify SHA-256, hot-swap ~/.local/bin binary & reload runner/capsule
 gemini-unbox update --auto on      # Optional: automatically install SHA-256 verified updates every 12h
-gemini-unbox update --auto off     # Default: check every 12h & notify via capsule dot + OS notification
+gemini-unbox update --auto off     # Default: check every 12h & notify via capsule dot + focus-safe toast
 gemini-unbox update --auto status  # Inspect current version, last check time & auto-update mode
 ```
 
@@ -171,9 +172,13 @@ gemini-unbox env list                  # List configured variables (values are a
 gemini-unbox copy-desc                 # Copy recommended Gemini App Description to clipboard
 ```
 
-### Real-Time macOS `Aqua` Session Architecture
+## Architecture (Unidirectional 4-Layer DAG)
 
-Desktop AI apps on macOS launch Local MCP stdio processes inside a restricted `Background` launchd session where `login.keychain-db` is locked and desktop window servers are isolated. `gemini-unbox install` registers a lightweight `KeepAlive` per-user `LaunchAgent` (`io.gemini-unbox.runner`, `LimitLoadToSessionType = Aqua`) bound to a `0600` Unix Domain Socket (`~/.config/gemini-unbox/runner.sock`), giving approved commands live Keychain/SSH access and hosting the non-blocking AppKit companion capsule directly inside Gemini's window.
+- **L0 Foundation (`src/paths.rs`, `src/fs_store.rs`)**: Unified config/state directory resolution (`GEMINI_UNBOX_CONFIG_DIR`), path normalization, `fd-lock` + `tempfile` atomic JSON persistence, `ProcessFileLock`, SHA-256 verification, and detached background process spawning.
+- **L1 Pure Domain (`src/prompts.rs`, `src/policy/`, `src/history.rs`, `src/env_bridge.rs`)**: Unified `CommandRule` & `ScopeRule` models, workspace/symlink escape checks, progressive `Allow` counters (`history.json`), and `env.json` variable overrides.
+- **L2 Execution & Update Engine (`src/installer.rs`, `src/exec.rs`, `src/update.rs`)**: Atomic binary hot-swap, direct `argv` process execution with process-group timeout termination, and pure `UpdateTickOutcome` / `ManualUpdateOutcome` release management.
+- **L3 Platform Services (`src/ui/`, `src/runner.rs`)**: Shared cross-platform window geometry & `CompanionViewModel`, native `objc2` AppKit & `windows-sys` High-DPI capsules/toasts, and the macOS `Aqua` `LaunchAgent` (`io.gemini-unbox.runner`, `0600` `runner.sock`) bridging live `login.keychain-db` and GUI session rendering.
+- **L4 Entrypoints (`src/mcp.rs`, `src/cli.rs`, `src/main.rs`)**: Stdio JSON-RPC 2.0 server and top-down CLI orchestration.
 
 ## License
 

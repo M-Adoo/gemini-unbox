@@ -40,8 +40,7 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.target }}-${{ hashFiles('src/**/*.rs') }}
-          cache-workspace-crates: "true"
+          shared-key: release-${{ matrix.target }}
       - name: Run unit tests on native runner
         if: matrix.target != 'aarch64-pc-windows-msvc'
         run: cargo test --locked --target ${{ matrix.target }}
@@ -111,8 +110,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          key: publish-${{ hashFiles('src/**/*.rs') }}
-          cache-workspace-crates: "true"
+          shared-key: publish
       - name: Check crates.io bootstrap and version status
         id: check_crate
         run: |
