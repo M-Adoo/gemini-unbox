@@ -1,178 +1,118 @@
-//! Minimalist two-row approval bar (`Allow Once` primary / `Always Allow` / `Cancel`)
-//! anchored to Gemini Desktop App's window on macOS Apple Silicon (`AppKit` + `CoreGraphics`)
-//! and Windows (`Win32`), with zero external crate dependencies.
+//! Quiet, draggable bottom-right Companion Capsule (`◆ Unbox`) for Gemini Desktop App
+//! on macOS Apple Silicon (`AppKit` + `CoreGraphics`) and Windows (`Win32`), with zero external crates.
+//!
+//! Stays quietly collapsed (`◆ Unbox · N`) above Gemini's input bar with drag-to-move position
+//! memory (`ui.json`) and automatic occlusion hiding. Click anytime to expand the settings console
+//! to promote recent commands (`[+ 允许]`), revoke active allowlist rules (`[×]`), or manage
+//! authorized workspace folders (`[+ 目录]`).
 
+use crate::history::{
+    HistoryStore, SuggestedRule, history_path_for_policy, promote_rule_to_allowlist,
+};
 use crate::json::{self, JsonValue};
-use crate::policy::{default_config_dir, user_home_dir};
+use crate::policy::{PolicyConfig, PolicyDecision, default_config_dir, user_home_dir};
 use std::fs;
-use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, SystemTime};
+
+/// Default inset from Gemini Desktop App's right window border (`20pt`).
+pub const DEFAULT_RIGHT_INSET: i64 = 20;
+/// Default offset above Gemini Desktop App's bottom window border (`116pt`, right above input bar).
+pub const DEFAULT_BOTTOM_OFFSET: i64 = 116;
+
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+const MAX_RECENT_ROWS: usize = 3;
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+const RULES_PER_PAGE: usize = 4;
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+const ROOTS_PER_PAGE: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UserChoice {
-    AlwaysAllow,
-    AllowOnce,
-    Cancel,
+pub struct SavedUiState {
+    pub right_inset: i64,
+    pub bottom_offset: i64,
+    pub window_x: Option<i64>,
+    pub window_y: Option<i64>,
+    pub hidden: bool,
 }
 
-impl UserChoice {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            UserChoice::AlwaysAllow => "always",
-            UserChoice::AllowOnce => "once",
-            UserChoice::Cancel => "cancel",
+impl Default for SavedUiState {
+    fn default() -> Self {
+        Self {
+            right_inset: DEFAULT_RIGHT_INSET,
+            bottom_offset: DEFAULT_BOTTOM_OFFSET,
+            window_x: None,
+            window_y: None,
+            hidden: false,
         }
     }
-
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub fn from_str(s: &str) -> Self {
-        match s {
-            "always" => UserChoice::AlwaysAllow,
-            "once" => UserChoice::AllowOnce,
-            _ => UserChoice::Cancel,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct ApprovalRequest {
-    pub argv: Vec<String>,
-    pub cwd: String,
-    pub cwd_authorized: bool,
-    pub external_path_arg: Option<String>,
-    pub scope_labels: Vec<String>,
-}
-
-impl ApprovalRequest {
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub fn to_json(&self) -> JsonValue {
-        let mut fields = vec![
-            (
-                "argv",
-                JsonValue::Array(self.argv.iter().map(JsonValue::str).collect()),
-            ),
-            ("cwd", JsonValue::str(&self.cwd)),
-            ("cwd_authorized", JsonValue::Bool(self.cwd_authorized)),
-            (
-                "scope_labels",
-                JsonValue::Array(self.scope_labels.iter().map(JsonValue::str).collect()),
-            ),
-        ];
-        if let Some(ext) = &self.external_path_arg {
-            fields.push(("external_path_arg", JsonValue::str(ext)));
-        }
-        JsonValue::obj(fields)
-    }
-
-    pub fn from_json(val: &JsonValue) -> Option<Self> {
-        let argv = val
-            .get("argv")?
-            .as_array()?
-            .iter()
-            .filter_map(|v| v.as_str().map(|s| s.to_string()))
-            .collect::<Vec<_>>();
-        if argv.is_empty() {
-            return None;
-        }
-        let cwd = val.get("cwd")?.as_str()?.to_string();
-        let cwd_authorized = matches!(val.get("cwd_authorized"), Some(JsonValue::Bool(true)));
-        let external_path_arg = val
-            .get("external_path_arg")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
-        let scope_labels = val
-            .get("scope_labels")
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-
-        Some(Self {
-            argv,
-            cwd,
-            cwd_authorized,
-            external_path_arg,
-            scope_labels,
-        })
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct ApprovalOutcome {
-    pub choice: UserChoice,
-    pub scope_index: usize,
-}
-
-impl ApprovalOutcome {
-    pub fn to_json(&self) -> JsonValue {
-        JsonValue::obj(vec![
-            ("choice", JsonValue::str(self.choice.as_str())),
-            ("scope_index", JsonValue::Int(self.scope_index as i64)),
-        ])
-    }
-
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    pub fn from_json(val: &JsonValue) -> Option<Self> {
-        let choice = UserChoice::from_str(val.get("choice")?.as_str()?);
-        let scope_index = val
-            .get("scope_index")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0)
-            .max(0) as usize;
-        Some(Self {
-            choice,
-            scope_index,
-        })
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub struct SavedUiPosition {
-    pub window_x: i64,
-    pub window_y: i64,
-    pub rel_dx: Option<i64>,
-    pub rel_dy: Option<i64>,
 }
 
 pub fn ui_state_path() -> PathBuf {
     default_config_dir(&user_home_dir()).join("ui.json")
 }
 
-pub fn load_saved_ui_state() -> Option<SavedUiPosition> {
-    let content = fs::read_to_string(ui_state_path()).ok()?;
-    let parsed = json::parse(&content).ok()?;
-    let window_x = parsed.get("window_x")?.as_i64()?;
-    let window_y = parsed.get("window_y")?.as_i64()?;
-    let rel_dx = parsed.get("rel_dx").and_then(|v| v.as_i64());
-    let rel_dy = parsed.get("rel_dy").and_then(|v| v.as_i64());
-    Some(SavedUiPosition {
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub fn companion_stop_path() -> PathBuf {
+    default_config_dir(&user_home_dir()).join("companion.stop")
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn companion_pid_path() -> PathBuf {
+    default_config_dir(&user_home_dir()).join("companion.pid")
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn companion_lock_path() -> PathBuf {
+    default_config_dir(&user_home_dir()).join("companion.lock")
+}
+
+pub fn load_saved_ui_state() -> SavedUiState {
+    let Ok(content) = fs::read_to_string(ui_state_path()) else {
+        return SavedUiState::default();
+    };
+    let Ok(parsed) = json::parse(&content) else {
+        return SavedUiState::default();
+    };
+    let right_inset = parsed
+        .get("right_inset")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(DEFAULT_RIGHT_INSET)
+        .max(8);
+    let bottom_offset = parsed
+        .get("bottom_offset")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(DEFAULT_BOTTOM_OFFSET)
+        .max(8);
+    let window_x = parsed.get("window_x").and_then(|v| v.as_i64());
+    let window_y = parsed.get("window_y").and_then(|v| v.as_i64());
+    let hidden = matches!(parsed.get("hidden"), Some(JsonValue::Bool(true)));
+    SavedUiState {
+        right_inset,
+        bottom_offset,
         window_x,
         window_y,
-        rel_dx,
-        rel_dy,
-    })
+        hidden,
+    }
 }
 
-pub fn load_saved_position() -> Option<(i64, i64)> {
-    load_saved_ui_state().map(|s| (s.window_x, s.window_y))
-}
-
-pub fn save_window_position_with_rel(x: i64, y: i64, rel: Option<(i64, i64)>) {
+pub fn save_ui_state(state: &SavedUiState) {
     let path = ui_state_path();
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
     let mut fields = vec![
-        ("window_x", JsonValue::Int(x)),
-        ("window_y", JsonValue::Int(y)),
+        ("right_inset", JsonValue::Int(state.right_inset.max(8))),
+        ("bottom_offset", JsonValue::Int(state.bottom_offset.max(8))),
+        ("hidden", JsonValue::Bool(state.hidden)),
     ];
-    if let Some((dx, dy)) = rel {
-        fields.push(("rel_dx", JsonValue::Int(dx)));
-        fields.push(("rel_dy", JsonValue::Int(dy)));
+    if let Some(wx) = state.window_x {
+        fields.push(("window_x", JsonValue::Int(wx)));
+    }
+    if let Some(wy) = state.window_y {
+        fields.push(("window_y", JsonValue::Int(wy)));
     }
     let doc = JsonValue::obj(fields);
     let tmp = path.with_extension("json.tmp");
@@ -185,17 +125,116 @@ pub fn save_window_position_with_rel(x: i64, y: i64, rel: Option<(i64, i64)>) {
     }
 }
 
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub fn save_anchor_offsets(right_inset: i64, bottom_offset: i64, fallback_xy: Option<(i64, i64)>) {
+    let mut cur = load_saved_ui_state();
+    cur.right_inset = right_inset.max(8);
+    cur.bottom_offset = bottom_offset.max(8);
+    if let Some((wx, wy)) = fallback_xy {
+        cur.window_x = Some(wx);
+        cur.window_y = Some(wy);
+    }
+    save_ui_state(&cur);
+}
+
+pub fn set_ui_hidden(hidden: bool) -> Result<(), String> {
+    let mut cur = load_saved_ui_state();
+    cur.hidden = hidden;
+    save_ui_state(&cur);
+    if hidden {
+        stop_companion_process();
+    } else {
+        let _ = fs::remove_file(companion_stop_path());
+        ensure_companion_running_now();
+    }
+    Ok(())
+}
+
 pub fn reset_saved_position() -> Result<bool, String> {
     let path = ui_state_path();
-    if path.exists() {
+    let existed = path.exists();
+    if existed {
         fs::remove_file(&path)
             .map_err(|e| format!("failed to remove '{}': {}", path.display(), e))?;
-        Ok(true)
-    } else {
-        Ok(false)
+    }
+    let _ = fs::remove_file(companion_stop_path());
+    ensure_companion_running_now();
+    Ok(existed)
+}
+
+pub fn ensure_companion_running_now() {
+    if load_saved_ui_state().hidden {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if crate::runner::try_ensure_companion_via_daemon() {
+            return;
+        }
+        spawn_companion_if_enabled();
+    }
+    #[cfg(windows)]
+    {
+        spawn_companion_if_enabled();
     }
 }
 
+pub fn spawn_companion_if_enabled() {
+    if load_saved_ui_state().hidden {
+        return;
+    }
+    let _ = fs::remove_file(companion_stop_path());
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut cmd = Command::new(exe);
+    cmd.arg("--companion")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let _ = cmd.spawn();
+}
+
+pub fn stop_companion_process() {
+    let stop_file = companion_stop_path();
+    if let Some(parent) = stop_file.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(&stop_file, b"stop\n");
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(raw) = fs::read_to_string(companion_pid_path())
+            && let Ok(pid) = raw.trim().parse::<u32>()
+            && pid > 1
+        {
+            let _ = Command::new("/bin/kill")
+                .args(["-TERM", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        thread::sleep(Duration::from_millis(60));
+        let _ = fs::remove_file(companion_pid_path());
+    }
+
+    #[cfg(windows)]
+    {
+        // Give any active Win32 companion tick (~350ms) a moment to observe companion.stop.
+        thread::sleep(Duration::from_millis(80));
+    }
+}
+
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 pub fn shorten_home_path(raw: &str) -> String {
     let home = user_home_dir().display().to_string();
     if !home.is_empty() {
@@ -211,114 +250,324 @@ pub fn shorten_home_path(raw: &str) -> String {
     raw.to_string()
 }
 
-pub fn format_argv_display(argv: &[String]) -> String {
-    let joined = argv
-        .iter()
-        .map(|tok| {
-            if tok.is_empty() {
-                "\"\"".to_string()
-            } else if tok
-                .chars()
-                .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '$' | '\\'))
-            {
-                format!("{:?}", tok)
-            } else {
-                tok.clone()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    let count = joined.chars().count();
-    if count > 512 {
-        let head: String = joined.chars().take(500).collect();
-        format!("{}… ({} chars)", head, count)
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+fn truncate_end(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        s.to_string()
     } else {
-        joined
+        let head: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{}…", head)
     }
 }
 
-/// Prompt the user via the native bottom-docked draggable 3-button panel.
-pub fn prompt_approval(req: &ApprovalRequest) -> Result<ApprovalOutcome, String> {
-    #[cfg(target_os = "macos")]
-    {
-        if let Some(res) = crate::runner::try_prompt_via_daemon(req) {
-            return res;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub enum PanelMode {
+    Collapsed,
+    Expanded,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub struct RecentRow {
+    pub display: String,
+    pub cwd: String,
+    pub count: u32,
+    pub suggested: Option<SuggestedRule>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub struct RuleRow {
+    pub is_exact: bool,
+    pub tokens: Vec<String>,
+    pub display: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub struct RootRow {
+    pub full_path: String,
+    pub short_display: String,
+}
+
+#[derive(Debug, Clone, Default)]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub struct CompanionSnapshot {
+    pub recent: Vec<RecentRow>,
+    pub rules: Vec<RuleRow>,
+    pub roots: Vec<RootRow>,
+}
+
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+impl CompanionSnapshot {
+    pub fn capture(policy: &PolicyConfig) -> Self {
+        let cfg = policy.load_saved_config().unwrap_or_default();
+        let mut rules = Vec::new();
+        for p in &cfg.allowed_prefixes {
+            rules.push(RuleRow {
+                is_exact: false,
+                tokens: p.clone(),
+                display: format!("{} *", p.join(" ")),
+            });
         }
-        spawn_local_dialog_helper(req)
+        for e in &cfg.allowed_exact {
+            rules.push(RuleRow {
+                is_exact: true,
+                tokens: e.clone(),
+                display: e.join(" "),
+            });
+        }
+
+        let roots = policy
+            .display_roots()
+            .into_iter()
+            .map(|r| RootRow {
+                short_display: shorten_home_path(&r),
+                full_path: r,
+            })
+            .collect::<Vec<_>>();
+
+        let store = HistoryStore::load(&history_path_for_policy(policy));
+        let mut recent = Vec::new();
+        for entry in &store.recent {
+            let cwd_path = PathBuf::from(&entry.cwd);
+            if cwd_path.is_dir()
+                && matches!(
+                    policy.evaluate_command(&entry.argv, &cwd_path),
+                    Ok(PolicyDecision::FastPass(_))
+                )
+            {
+                continue;
+            }
+            let display = match &entry.suggested {
+                Some(sug) => sug.display.clone(),
+                None => entry.argv.join(" "),
+            };
+            recent.push(RecentRow {
+                display: truncate_end(&display, 28),
+                cwd: entry.cwd.clone(),
+                count: entry.count,
+                suggested: entry.suggested.clone(),
+            });
+            if recent.len() >= MAX_RECENT_ROWS {
+                break;
+            }
+        }
+
+        Self {
+            recent,
+            rules,
+            roots,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub enum UiAction {
+    Expand,
+    Collapse,
+    PromoteRecent(usize),
+    RemoveRule(usize),
+    RemoveRoot(usize),
+    AddRootDialog,
+    RulesPrev,
+    RulesNext,
+    RootsPrev,
+    RootsNext,
+}
+
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub struct CompanionController {
+    pub policy: PolicyConfig,
+    pub mode: PanelMode,
+    pub snapshot: CompanionSnapshot,
+    pub rules_page: usize,
+    pub roots_page: usize,
+    last_allowlist_mtime: Option<SystemTime>,
+    last_history_mtime: Option<SystemTime>,
+}
+
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+impl CompanionController {
+    pub fn new(policy: PolicyConfig) -> Self {
+        let hist_path = history_path_for_policy(&policy);
+        let allow_mtime = file_mtime(&policy.allowlist_path);
+        let hist_mtime = file_mtime(&hist_path);
+        let snapshot = CompanionSnapshot::capture(&policy);
+        Self {
+            policy,
+            mode: PanelMode::Collapsed,
+            snapshot,
+            rules_page: 0,
+            roots_page: 0,
+            last_allowlist_mtime: allow_mtime,
+            last_history_mtime: hist_mtime,
+        }
     }
 
+    pub fn reload_now(&mut self) {
+        let hist_path = history_path_for_policy(&self.policy);
+        self.last_allowlist_mtime = file_mtime(&self.policy.allowlist_path);
+        self.last_history_mtime = file_mtime(&hist_path);
+        self.snapshot = CompanionSnapshot::capture(&self.policy);
+        self.clamp_pages();
+    }
+
+    /// Poll file mtimes; returns `true` if UI needs redraw/rebuild.
+    pub fn poll_external_changes(&mut self) -> bool {
+        let hist_path = history_path_for_policy(&self.policy);
+        let cur_allow = file_mtime(&self.policy.allowlist_path);
+        let cur_hist = file_mtime(&hist_path);
+        if cur_allow != self.last_allowlist_mtime || cur_hist != self.last_history_mtime {
+            self.reload_now();
+            return true;
+        }
+        false
+    }
+
+    pub fn handle_action(&mut self, action: UiAction, picked_folder: Option<String>) -> bool {
+        match action {
+            UiAction::Expand => {
+                self.reload_now();
+                self.mode = PanelMode::Expanded;
+                true
+            }
+            UiAction::Collapse => {
+                self.mode = PanelMode::Collapsed;
+                true
+            }
+            UiAction::PromoteRecent(idx) => {
+                if let Some(row) = self.snapshot.recent.get(idx).cloned()
+                    && let Some(rule) = &row.suggested
+                {
+                    let _ = promote_rule_to_allowlist(&self.policy, rule, &row.cwd);
+                    self.reload_now();
+                    return true;
+                }
+                false
+            }
+            UiAction::RemoveRule(idx) => {
+                if let Some(rule) = self.snapshot.rules.get(idx).cloned() {
+                    let _ = self
+                        .policy
+                        .remove_specific_rule(rule.is_exact, &rule.tokens);
+                    self.reload_now();
+                    return true;
+                }
+                false
+            }
+            UiAction::RemoveRoot(idx) => {
+                if let Some(root) = self.snapshot.roots.get(idx).cloned() {
+                    let _ = self.policy.remove_extra_root(&root.full_path);
+                    self.reload_now();
+                    return true;
+                }
+                false
+            }
+            UiAction::AddRootDialog => {
+                if let Some(dir) = picked_folder
+                    && !dir.trim().is_empty()
+                {
+                    let _ = self.policy.add_extra_root(dir.trim());
+                    self.reload_now();
+                    return true;
+                }
+                false
+            }
+            UiAction::RulesPrev => {
+                if self.rules_page > 0 {
+                    self.rules_page -= 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            UiAction::RulesNext => {
+                let max_page = total_pages(self.snapshot.rules.len(), RULES_PER_PAGE);
+                if self.rules_page + 1 < max_page {
+                    self.rules_page += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            UiAction::RootsPrev => {
+                if self.roots_page > 0 {
+                    self.roots_page -= 1;
+                    true
+                } else {
+                    false
+                }
+            }
+            UiAction::RootsNext => {
+                let max_page = total_pages(self.snapshot.roots.len(), ROOTS_PER_PAGE);
+                if self.roots_page + 1 < max_page {
+                    self.roots_page += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    pub fn rules_slice(&self) -> (usize, &[RuleRow], usize) {
+        let total = total_pages(self.snapshot.rules.len(), RULES_PER_PAGE);
+        let start = (self.rules_page * RULES_PER_PAGE).min(self.snapshot.rules.len());
+        let end = (start + RULES_PER_PAGE).min(self.snapshot.rules.len());
+        (start, &self.snapshot.rules[start..end], total)
+    }
+
+    pub fn roots_slice(&self) -> (usize, &[RootRow], usize) {
+        let total = total_pages(self.snapshot.roots.len(), ROOTS_PER_PAGE);
+        let start = (self.roots_page * ROOTS_PER_PAGE).min(self.snapshot.roots.len());
+        let end = (start + ROOTS_PER_PAGE).min(self.snapshot.roots.len());
+        (start, &self.snapshot.roots[start..end], total)
+    }
+
+    fn clamp_pages(&mut self) {
+        let max_r = total_pages(self.snapshot.rules.len(), RULES_PER_PAGE);
+        if self.rules_page >= max_r {
+            self.rules_page = max_r.saturating_sub(1);
+        }
+        let max_w = total_pages(self.snapshot.roots.len(), ROOTS_PER_PAGE);
+        if self.roots_page >= max_w {
+            self.roots_page = max_w.saturating_sub(1);
+        }
+    }
+}
+
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+fn total_pages(len: usize, per_page: usize) -> usize {
+    if len == 0 { 1 } else { len.div_ceil(per_page) }
+}
+
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+fn file_mtime(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).ok().and_then(|m| m.modified().ok())
+}
+
+/// Entry point for hidden `gemini-unbox --companion` single-instance UI daemon.
+pub fn run_companion_process(policy: &PolicyConfig) -> Result<(), String> {
+    if load_saved_ui_state().hidden {
+        return Ok(());
+    }
+    let _ = fs::remove_file(companion_stop_path());
+
+    #[cfg(target_os = "macos")]
+    {
+        macos_ui::run_macos_companion(policy.clone())
+    }
     #[cfg(windows)]
     {
-        win32_ui::prompt_win32(req)
+        win32_ui::run_win32_companion(policy.clone())
     }
-
     #[cfg(not(any(target_os = "macos", windows)))]
     {
-        let _ = req;
-        Err("native GUI approval panel is only supported on macOS and Windows".to_string())
-    }
-}
-
-#[cfg(target_os = "macos")]
-pub fn spawn_local_dialog_helper(req: &ApprovalRequest) -> Result<ApprovalOutcome, String> {
-    use std::process::{Command, Stdio};
-
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("failed to locate gemini-unbox binary: {}", e))?;
-    let mut child = Command::new(exe)
-        .arg("--prompt-dialog")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to spawn approval panel helper: {}", e))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = writeln!(stdin, "{}", req.to_json().to_json_string());
-        let _ = stdin.flush();
-    }
-
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("failed waiting for approval panel: {}", e))?;
-
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("approval panel exited with error: {}", err.trim()));
-    }
-
-    let stdout_str = String::from_utf8_lossy(&out.stdout);
-    let parsed = json::parse(stdout_str.trim())
-        .map_err(|e| format!("invalid response from approval panel: {}", e))?;
-    ApprovalOutcome::from_json(&parsed)
-        .ok_or_else(|| "malformed outcome payload from approval panel".to_string())
-}
-
-/// Entry point for hidden `gemini-unbox --prompt-dialog` helper on macOS (runs on main thread).
-pub fn run_dialog_subprocess() -> Result<(), String> {
-    let mut line = String::new();
-    io::stdin()
-        .lock()
-        .read_line(&mut line)
-        .map_err(|e| format!("failed reading dialog request from stdin: {}", e))?;
-    let parsed =
-        json::parse(line.trim()).map_err(|e| format!("invalid dialog JSON on stdin: {}", e))?;
-    let req = ApprovalRequest::from_json(&parsed)
-        .ok_or_else(|| "missing required fields in dialog request JSON".to_string())?;
-
-    #[cfg(target_os = "macos")]
-    {
-        let outcome = macos_ui::show_macos_panel(&req)?;
-        println!("{}", outcome.to_json().to_json_string());
-        io::stdout().flush().ok();
-        Ok(())
-    }
-
-    #[cfg(not(target_os = "macos"))]
-    {
-        let outcome = prompt_approval(&req)?;
-        println!("{}", outcome.to_json().to_json_string());
-        io::stdout().flush().ok();
+        let _ = policy;
         Ok(())
     }
 }
@@ -326,13 +575,17 @@ pub fn run_dialog_subprocess() -> Result<(), String> {
 #[cfg(target_os = "macos")]
 mod macos_ui {
     use super::{
-        ApprovalOutcome, ApprovalRequest, UserChoice, format_argv_display, load_saved_ui_state,
-        save_window_position_with_rel, shorten_home_path,
+        CompanionController, PanelMode, UiAction, companion_lock_path, companion_pid_path,
+        companion_stop_path, load_saved_ui_state, save_anchor_offsets, shorten_home_path,
+        truncate_end,
     };
-    use std::ffi::{CStr, CString, c_char, c_short, c_void};
+    use crate::policy::PolicyConfig;
+    use std::ffi::{CStr, CString, c_char, c_int, c_short, c_void};
+    use std::fs::{self, OpenOptions};
     use std::mem::transmute;
+    use std::os::unix::io::AsRawFd;
     use std::ptr::null_mut;
-    use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Mutex, OnceLock};
 
     type Id = *mut c_void;
@@ -341,11 +594,17 @@ mod macos_ui {
 
     const YES: ObjcBool = true;
     const NO: ObjcBool = false;
-
-    // 64-bit Apple Silicon AppKit NSTextAlignment values:
     const ALIGN_LEFT: usize = 0;
     const ALIGN_CENTER: usize = 1;
     const ALIGN_RIGHT: usize = 2;
+
+    const LOCK_EX: c_int = 2;
+    const LOCK_NB: c_int = 4;
+
+    const COLLAPSED_W: f64 = 112.0;
+    const COLLAPSED_H: f64 = 30.0;
+    const EXPANDED_W: f64 = 356.0;
+    const EXPANDED_H: f64 = 398.0;
 
     #[repr(C)]
     #[derive(Copy, Clone, Debug)]
@@ -374,16 +633,19 @@ mod macos_ui {
         frame: NSRect,
     }
 
-    #[derive(Copy, Clone, Debug)]
-    struct FollowTracker {
+    struct MacCompanionGlobal {
+        ctrl: CompanionController,
+        right_inset: f64,
+        bottom_offset: f64,
         locked_win_num: isize,
-        rel_dx: f64,
-        rel_dy: f64,
-        has_anchor: bool,
-        was_mouse_down: bool,
-        idle_ticks_since_up: u8,
-        ever_saw_gemini: bool,
+        last_gem: Option<HostWindowInfo>,
         hidden_by_tracker: bool,
+        drag_start_mouse: NSPoint,
+        drag_start_origin: NSPoint,
+        dragging_active: bool,
+        did_drag: bool,
+        drag_click_expand: bool,
+        action_map: Vec<(usize, UiAction)>,
     }
 
     #[link(name = "AppKit", kind = "framework")]
@@ -399,8 +661,8 @@ mod macos_ui {
         fn CFRelease(cf: *const c_void);
     }
 
-    #[link(name = "objc")]
     unsafe extern "C" {
+        fn flock(fd: c_int, operation: c_int) -> c_int;
         fn objc_getClass(name: *const c_char) -> Id;
         fn sel_registerName(name: *const c_char) -> Sel;
         fn objc_msgSend();
@@ -414,27 +676,10 @@ mod macos_ui {
         fn objc_registerClassPair(cls: Id);
     }
 
-    static DECISION: AtomicI32 = AtomicI32::new(0);
-    static ACTIVE_PANEL_PTR: AtomicUsize = AtomicUsize::new(0);
+    static PANEL_PTR: AtomicUsize = AtomicUsize::new(0);
     static PRESSED_PILL_PTR: AtomicUsize = AtomicUsize::new(0);
-    static TRACKER_STATE: Mutex<FollowTracker> = Mutex::new(FollowTracker {
-        locked_win_num: 0,
-        rel_dx: -278.0,
-        rel_dy: 118.0,
-        has_anchor: false,
-        was_mouse_down: false,
-        idle_ticks_since_up: 0,
-        ever_saw_gemini: false,
-        hidden_by_tracker: false,
-    });
-    static CLASSES_INIT: OnceLock<(usize, usize, usize, usize)> = OnceLock::new();
-
-    const PANEL_W: f64 = 556.0;
-    const PANEL_H_COMPACT: f64 = 108.0;
-    const PANEL_H_MEDIUM: f64 = 120.0;
-    const PANEL_H_WRAPPED: f64 = 136.0;
-    // Default vertical offset above Gemini Desktop App's bottom window edge (~118pt clears input box)
-    const GEMINI_BOTTOM_OFFSET_Y: f64 = 118.0;
+    static STATE: OnceLock<Mutex<MacCompanionGlobal>> = OnceLock::new();
+    static CLASSES_ONCE: OnceLock<(usize, usize, usize)> = OnceLock::new();
 
     fn cls(name: &str) -> Id {
         let c = CString::new(name).unwrap();
@@ -517,10 +762,11 @@ mod macos_ui {
         }
     }
 
-    unsafe fn send_void_rect(obj: Id, s: Sel, r: NSRect) {
+    unsafe fn send_set_frame(obj: Id, r: NSRect, display: ObjcBool) {
         unsafe {
-            let f: unsafe extern "C" fn(Id, Sel, NSRect) = transmute(objc_msgSend as *const ());
-            f(obj, s, r);
+            let f: unsafe extern "C" fn(Id, Sel, NSRect, ObjcBool) =
+                transmute(objc_msgSend as *const ());
+            f(obj, sel("setFrame:display:"), r, display);
         }
     }
 
@@ -541,6 +787,13 @@ mod macos_ui {
     unsafe fn send_f64(obj: Id, s: Sel) -> f64 {
         unsafe {
             let f: unsafe extern "C" fn(Id, Sel) -> f64 = transmute(objc_msgSend as *const ());
+            f(obj, s)
+        }
+    }
+
+    unsafe fn send_point(obj: Id, s: Sel) -> NSPoint {
+        unsafe {
+            let f: unsafe extern "C" fn(Id, Sel) -> NSPoint = transmute(objc_msgSend as *const ());
             f(obj, s)
         }
     }
@@ -570,7 +823,7 @@ mod macos_ui {
                 sel("initWithBytes:length:encoding:"),
                 text.as_ptr() as *const c_void,
                 text.len(),
-                4, // NSUTF8StringEncoding
+                4,
             )
         }
     }
@@ -635,9 +888,16 @@ mod macos_ui {
         unsafe {
             let appearance = send_id(app, sel("effectiveAppearance"));
             if appearance.is_null() {
-                return false;
+                return true;
             }
             nsstring_to_rust(send_id(appearance, sel("name"))).is_some_and(|n| n.contains("Dark"))
+        }
+    }
+
+    fn mode_dimensions(mode: PanelMode) -> (f64, f64) {
+        match mode {
+            PanelMode::Collapsed => (COLLAPSED_W, COLLAPSED_H),
+            PanelMode::Expanded => (EXPANDED_W, EXPANDED_H),
         }
     }
 
@@ -669,37 +929,46 @@ mod macos_ui {
         false
     }
 
-    unsafe fn is_window_fullscreen_on_its_screen(gem_frame: NSRect) -> bool {
-        unsafe {
-            let screens = send_id(cls("NSScreen"), sel("screens"));
-            if screens.is_null() {
-                return false;
-            }
-            let cx = gem_frame.origin.x + gem_frame.size.width / 2.0;
-            let cy = gem_frame.origin.y + gem_frame.size.height / 2.0;
-            let count = send_usize(screens, sel("count"));
-            for idx in 0..count {
-                let scr = send_id_usize(screens, sel("objectAtIndex:"), idx);
-                if scr.is_null() {
-                    continue;
-                }
-                let full = send_rect(scr, sel("frame"));
-                if cx >= full.origin.x
-                    && cx <= full.origin.x + full.size.width
-                    && cy >= full.origin.y
-                    && cy <= full.origin.y + full.size.height
-                {
-                    return (gem_frame.size.width - full.size.width).abs() < 8.0
-                        && (gem_frame.size.height - full.size.height).abs() < 8.0;
-                }
-            }
-            false
+    fn compute_anchored_frame(
+        mode: PanelMode,
+        right_inset: f64,
+        bottom_offset: f64,
+        gem: Option<HostWindowInfo>,
+    ) -> NSRect {
+        let (w, h) = mode_dimensions(mode);
+        if let Some(g) = gem {
+            let gem_right = g.frame.origin.x + g.frame.size.width;
+            let raw_x = gem_right - right_inset - w;
+            let raw_y = g.frame.origin.y + bottom_offset;
+            let min_x = g.frame.origin.x + 12.0;
+            let max_x = (gem_right - w - 12.0).max(min_x);
+            let min_y = g.frame.origin.y + 12.0;
+            let max_y = (g.frame.origin.y + g.frame.size.height - h - 12.0).max(min_y);
+            return NSRect {
+                origin: NSPoint {
+                    x: raw_x.clamp(min_x, max_x).round(),
+                    y: raw_y.clamp(min_y, max_y).round(),
+                },
+                size: NSSize {
+                    width: w,
+                    height: h,
+                },
+            };
+        }
+
+        let saved = load_saved_ui_state();
+        NSRect {
+            origin: NSPoint {
+                x: saved.window_x.unwrap_or(960) as f64,
+                y: saved.window_y.unwrap_or(160) as f64,
+            },
+            size: NSSize {
+                width: w,
+                height: h,
+            },
         }
     }
 
-    /// Scan front-to-back on-screen windows (`CGWindowListCopyWindowInfo`, zero TCC permissions).
-    /// Locks onto Gemini's exact `kCGWindowNumber` once discovered so activating windows on
-    /// another display can NEVER switch the anchor onto a different monitor.
     unsafe fn scan_onscreen_windows(
         locked_win_num: isize,
     ) -> (Option<HostWindowInfo>, Vec<NSRect>) {
@@ -712,7 +981,6 @@ mod macos_ui {
                 900.0
             };
 
-            // kCGWindowListOptionOnScreenOnly (1) | kCGWindowListExcludeDesktopElements (16) = 17
             let info_arr = CGWindowListCopyWindowInfo(17, 0);
             if info_arr.is_null() {
                 return (None, Vec::new());
@@ -743,7 +1011,6 @@ mod macos_ui {
                 if !pid_obj.is_null() && send_isize(pid_obj, sel("integerValue")) == my_pid {
                     continue;
                 }
-                // Only normal app windows (layer == 0); ignore screenshot HUDs / menu bar / notifications
                 let layer_obj = send_id_id(dict, sel("objectForKey:"), key_layer);
                 if layer_obj.is_null() || send_isize(layer_obj, sel("integerValue")) != 0 {
                     continue;
@@ -752,7 +1019,6 @@ mod macos_ui {
                 if !alpha_obj.is_null() && send_f64(alpha_obj, sel("doubleValue")) < 0.05 {
                     continue;
                 }
-
                 let bounds = send_id_id(dict, sel("objectForKey:"), key_bounds);
                 if bounds.is_null() {
                     continue;
@@ -813,10 +1079,8 @@ mod macos_ui {
                         });
                         break;
                     }
-                    // Skip small child popovers belonging to Gemini itself
                     continue;
                 }
-
                 above_rects.push(ak_rect);
             }
 
@@ -825,594 +1089,7 @@ mod macos_ui {
         }
     }
 
-    /// Check whether Gemini Desktop App has any window in the session (including minimized or other Spaces).
-    unsafe fn has_any_gemini_window_anywhere() -> bool {
-        unsafe {
-            // kCGWindowListExcludeDesktopElements = 16 (includes off-screen / minimized / other Spaces)
-            let info_arr = CGWindowListCopyWindowInfo(16, 0);
-            if info_arr.is_null() {
-                return false;
-            }
-            let key_owner = nsstring("kCGWindowOwnerName");
-            let count = send_usize(info_arr, sel("count"));
-            let mut exists = false;
-            for i in 0..count {
-                let dict = send_id_usize(info_arr, sel("objectAtIndex:"), i);
-                if dict.is_null() {
-                    continue;
-                }
-                if let Some(owner) =
-                    nsstring_to_rust(send_id_id(dict, sel("objectForKey:"), key_owner))
-                {
-                    let lower = owner.to_ascii_lowercase();
-                    if lower.contains("gemini") && !lower.contains("unbox") {
-                        exists = true;
-                        break;
-                    }
-                }
-            }
-            CFRelease(info_arr as *const c_void);
-            exists
-        }
-    }
-
-    unsafe fn stop_app_with_decision(code: i32) {
-        DECISION.store(code, Ordering::SeqCst);
-        unsafe {
-            let app = send_id(cls("NSApplication"), sel("sharedApplication"));
-            send_void_id(app, sel("stop:"), null_mut());
-
-            let mk_ev: unsafe extern "C" fn(
-                Id,
-                Sel,
-                usize,
-                NSPoint,
-                usize,
-                f64,
-                isize,
-                Id,
-                c_short,
-                isize,
-                isize,
-            ) -> Id = transmute(objc_msgSend as *const ());
-            let ev = mk_ev(
-                cls("NSEvent"),
-                sel(
-                    "otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:",
-                ),
-                15,
-                NSPoint { x: 0.0, y: 0.0 },
-                0,
-                0.0,
-                0,
-                null_mut(),
-                0,
-                0,
-                0,
-            );
-            if !ev.is_null() {
-                let post: unsafe extern "C" fn(Id, Sel, Id, ObjcBool) =
-                    transmute(objc_msgSend as *const ());
-                post(app, sel("postEvent:atStart:"), ev, YES);
-            }
-        }
-    }
-
-    unsafe fn set_pill_pressed_visual(pill: Id, pressed: bool) {
-        unsafe {
-            let layer = send_id(pill, sel("layer"));
-            if !layer.is_null() {
-                let f: unsafe extern "C" fn(Id, Sel, f32) = transmute(objc_msgSend as *const ());
-                f(layer, sel("setOpacity:"), if pressed { 0.72 } else { 1.0 });
-            }
-        }
-    }
-
-    unsafe fn is_event_inside_pill(pill: Id, ev: Id) -> bool {
-        if pill.is_null() || ev.is_null() {
-            return false;
-        }
-        unsafe {
-            let loc_fn: unsafe extern "C" fn(Id, Sel) -> NSPoint =
-                transmute(objc_msgSend as *const ());
-            let conv_fn: unsafe extern "C" fn(Id, Sel, NSPoint, Id) -> NSPoint =
-                transmute(objc_msgSend as *const ());
-            let win_pt = loc_fn(ev, sel("locationInWindow"));
-            let local = conv_fn(pill, sel("convertPoint:fromView:"), win_pt, null_mut());
-            let bounds = send_rect(pill, sel("bounds"));
-            local.x >= -2.0
-                && local.x <= bounds.size.width + 2.0
-                && local.y >= -2.0
-                && local.y <= bounds.size.height + 2.0
-        }
-    }
-
-    /// Passive AppKit responder methods for NonActivatingPanel pills:
-    /// `mouseDown:` ONLY records pressed state & dims opacity (NEVER closes the window);
-    /// `mouseDragged:` updates pressed highlight if dragged out/in;
-    /// `mouseUp:` triggers confirmation ONLY when the mouse button is physically released inside.
-    unsafe extern "C" fn pill_mouse_down(this: Id, _cmd: Sel, _ev: Id) {
-        PRESSED_PILL_PTR.store(this as usize, Ordering::SeqCst);
-        unsafe { set_pill_pressed_visual(this, true) };
-    }
-
-    unsafe extern "C" fn pill_mouse_dragged(this: Id, _cmd: Sel, ev: Id) {
-        if PRESSED_PILL_PTR.load(Ordering::SeqCst) == this as usize {
-            unsafe {
-                let inside = is_event_inside_pill(this, ev);
-                set_pill_pressed_visual(this, inside);
-            }
-        }
-    }
-
-    unsafe fn handle_pill_mouse_up(this: Id, ev: Id, decision_code: i32) {
-        let prev = PRESSED_PILL_PTR.swap(0, Ordering::SeqCst);
-        unsafe {
-            set_pill_pressed_visual(this, false);
-            if prev == this as usize && is_event_inside_pill(this, ev) {
-                stop_app_with_decision(decision_code);
-            }
-        }
-    }
-
-    unsafe extern "C" fn on_pill_mouse_up_always(this: Id, _cmd: Sel, ev: Id) {
-        unsafe { handle_pill_mouse_up(this, ev, 1) };
-    }
-
-    unsafe extern "C" fn on_pill_mouse_up_once(this: Id, _cmd: Sel, ev: Id) {
-        unsafe { handle_pill_mouse_up(this, ev, 2) };
-    }
-
-    unsafe extern "C" fn on_pill_mouse_up_cancel(this: Id, _cmd: Sel, ev: Id) {
-        unsafe { handle_pill_mouse_up(this, ev, 0) };
-    }
-
-    unsafe extern "C" fn on_allow_once(_this: Id, _cmd: Sel, _sender: Id) {
-        unsafe { stop_app_with_decision(2) };
-    }
-
-    unsafe extern "C" fn on_cancel(_this: Id, _cmd: Sel, _sender: Id) {
-        unsafe { stop_app_with_decision(0) };
-    }
-
-    /// Periodic 80ms tracker: keeps the panel strictly pinned inside Gemini's own window on
-    /// Gemini's own monitor (preventing any cross-monitor jump when activating another display),
-    /// and hides (`orderOut:`) whenever another window covers Gemini on that monitor.
-    unsafe extern "C" fn on_follow_tick(_this: Id, _cmd: Sel, _timer: Id) {
-        let panel = ACTIVE_PANEL_PTR.load(Ordering::SeqCst) as Id;
-        if panel.is_null() {
-            return;
-        }
-        unsafe {
-            let tick_pool = send_id(send_id(cls("NSAutoreleasePool"), sel("alloc")), sel("init"));
-            let mouse_down = send_usize(cls("NSEvent"), sel("pressedMouseButtons")) != 0;
-            if let Ok(mut tr) = TRACKER_STATE.lock() {
-                if mouse_down {
-                    tr.was_mouse_down = true;
-                    tr.idle_ticks_since_up = 0;
-                } else {
-                    tr.idle_ticks_since_up = tr.idle_ticks_since_up.saturating_add(1);
-                    if tr.idle_ticks_since_up >= 4 {
-                        let stale_pill = PRESSED_PILL_PTR.swap(0, Ordering::SeqCst) as Id;
-                        if !stale_pill.is_null() {
-                            set_pill_pressed_visual(stale_pill, false);
-                        }
-                    }
-                    let (mut cur_gemini, mut above_rects) =
-                        scan_onscreen_windows(tr.locked_win_num);
-                    if cur_gemini.is_none() && tr.locked_win_num > 0 {
-                        // Fallback in case Gemini opened a replacement window
-                        let (re_gem, re_above) = scan_onscreen_windows(0);
-                        if re_gem.is_some() {
-                            cur_gemini = re_gem;
-                            above_rects = re_above;
-                        }
-                    }
-
-                    match cur_gemini {
-                        Some(gem) => {
-                            tr.ever_saw_gemini = true;
-                            if gem.window_number > 0 {
-                                tr.locked_win_num = gem.window_number;
-                            }
-                            let anchor_x = gem.frame.origin.x + gem.frame.size.width / 2.0;
-                            let anchor_y = gem.frame.origin.y;
-                            let mut panel_rect = send_rect(panel, sel("frame"));
-
-                            if !tr.has_anchor {
-                                let resolved =
-                                    resolve_initial_frame(panel_rect.size.height, Some(gem));
-                                tr.rel_dx = resolved.origin.x - anchor_x;
-                                tr.rel_dy = resolved.origin.y - anchor_y;
-                                tr.has_anchor = true;
-                            } else if tr.was_mouse_down {
-                                // Update user's custom drag offset ONLY if dragged within Gemini's window
-                                if intersection_area(panel_rect, gem.frame) > 400.0 {
-                                    let clamped_drag = clamp_to_gemini_window(
-                                        panel_rect.origin.x,
-                                        panel_rect.origin.y,
-                                        panel_rect.size.height,
-                                        gem.frame,
-                                    );
-                                    tr.rel_dx = clamped_drag.x - anchor_x;
-                                    tr.rel_dy = clamped_drag.y - anchor_y;
-                                }
-                            }
-                            tr.was_mouse_down = false;
-
-                            // Always enforce position inside Gemini's window so OS Space switches
-                            // on secondary monitors can NEVER pull the panel onto another screen!
-                            let expected = clamp_to_gemini_window(
-                                anchor_x + tr.rel_dx,
-                                anchor_y + tr.rel_dy,
-                                panel_rect.size.height,
-                                gem.frame,
-                            );
-                            if (panel_rect.origin.x - expected.x).abs() > 1.0
-                                || (panel_rect.origin.y - expected.y).abs() > 1.0
-                            {
-                                send_void_point(panel, sel("setFrameOrigin:"), expected);
-                                panel_rect.origin = expected;
-                            }
-
-                            if is_occluded_by_front_windows(panel_rect, gem.frame, &above_rects) {
-                                if !tr.hidden_by_tracker {
-                                    send_void_id(panel, sel("orderOut:"), null_mut());
-                                    tr.hidden_by_tracker = true;
-                                }
-                            } else if tr.hidden_by_tracker {
-                                send_void_isize(panel, sel("setLevel:"), 3);
-                                send_void(panel, sel("orderFrontRegardless"));
-                                tr.hidden_by_tracker = false;
-                            }
-                        }
-                        None => {
-                            tr.was_mouse_down = false;
-                            if tr.ever_saw_gemini && !tr.hidden_by_tracker {
-                                send_void_id(panel, sel("orderOut:"), null_mut());
-                                tr.hidden_by_tracker = true;
-                            }
-                        }
-                    }
-                }
-            }
-            send_void(tick_pool, sel("drain"));
-        }
-    }
-
-    unsafe extern "C" fn pill_accepts_first_mouse(_this: Id, _cmd: Sel, _ev: Id) -> ObjcBool {
-        YES
-    }
-
-    unsafe extern "C" fn pill_can_move_window(_this: Id, _cmd: Sel) -> ObjcBool {
-        NO
-    }
-
-    unsafe extern "C" fn pill_hit_test(this: Id, _cmd: Sel, pt: NSPoint) -> Id {
-        unsafe {
-            let f = send_rect(this, sel("frame"));
-            if pt.x >= f.origin.x
-                && pt.x <= f.origin.x + f.size.width
-                && pt.y >= f.origin.y
-                && pt.y <= f.origin.y + f.size.height
-            {
-                this
-            } else {
-                null_mut()
-            }
-        }
-    }
-
-    unsafe extern "C" fn pill_reset_cursors(this: Id, _cmd: Sel) {
-        unsafe {
-            let bounds = send_rect(this, sel("bounds"));
-            let hand = send_id(cls("NSCursor"), sel("pointingHandCursor"));
-            if !hand.is_null() {
-                let add_rect: unsafe extern "C" fn(Id, Sel, NSRect, Id) =
-                    transmute(objc_msgSend as *const ());
-                add_rect(this, sel("addCursorRect:cursor:"), bounds, hand);
-            }
-        }
-    }
-
-    unsafe fn register_pill_class(name: &str, mouse_up_fn: *const c_void) -> usize {
-        unsafe {
-            let cname = CString::new(name).unwrap();
-            let new_cls = objc_allocateClassPair(cls("NSView"), cname.as_ptr(), 0);
-            if new_cls.is_null() {
-                return cls("NSView") as usize;
-            }
-            let sig_mouse = CString::new("v@:@").unwrap();
-            let sig_first = CString::new("B@:@").unwrap();
-            let sig_bool = CString::new("B@:").unwrap();
-            let sig_hit = CString::new("@@:{CGPoint=dd}").unwrap();
-            let sig_void = CString::new("v@:").unwrap();
-
-            let _ = class_addMethod(
-                new_cls,
-                sel("mouseDown:"),
-                pill_mouse_down as *const c_void,
-                sig_mouse.as_ptr(),
-            );
-            let _ = class_addMethod(
-                new_cls,
-                sel("mouseDragged:"),
-                pill_mouse_dragged as *const c_void,
-                sig_mouse.as_ptr(),
-            );
-            let _ = class_addMethod(new_cls, sel("mouseUp:"), mouse_up_fn, sig_mouse.as_ptr());
-            let _ = class_addMethod(
-                new_cls,
-                sel("acceptsFirstMouse:"),
-                pill_accepts_first_mouse as *const c_void,
-                sig_first.as_ptr(),
-            );
-            let _ = class_addMethod(
-                new_cls,
-                sel("mouseDownCanMoveWindow"),
-                pill_can_move_window as *const c_void,
-                sig_bool.as_ptr(),
-            );
-            let _ = class_addMethod(
-                new_cls,
-                sel("hitTest:"),
-                pill_hit_test as *const c_void,
-                sig_hit.as_ptr(),
-            );
-            let _ = class_addMethod(
-                new_cls,
-                sel("resetCursorRects"),
-                pill_reset_cursors as *const c_void,
-                sig_void.as_ptr(),
-            );
-            objc_registerClassPair(new_cls);
-            new_cls as usize
-        }
-    }
-
-    fn ensure_ui_classes() -> (Id, Id, Id, Id) {
-        let &(t_cls, always_cls, once_cls, cancel_cls) = CLASSES_INIT.get_or_init(|| unsafe {
-            let cname = CString::new("GeminiUnboxActionTargetV3").unwrap();
-            let target_cls = objc_allocateClassPair(cls("NSObject"), cname.as_ptr(), 0);
-            let t_ptr = if target_cls.is_null() {
-                cls("NSObject") as usize
-            } else {
-                let sig = CString::new("v@:@").unwrap();
-                let _ = class_addMethod(
-                    target_cls,
-                    sel("onCancel:"),
-                    on_cancel as *const c_void,
-                    sig.as_ptr(),
-                );
-                let _ = class_addMethod(
-                    target_cls,
-                    sel("onAllowOnce:"),
-                    on_allow_once as *const c_void,
-                    sig.as_ptr(),
-                );
-                let _ = class_addMethod(
-                    target_cls,
-                    sel("onFollowTick:"),
-                    on_follow_tick as *const c_void,
-                    sig.as_ptr(),
-                );
-                objc_registerClassPair(target_cls);
-                target_cls as usize
-            };
-
-            let a_ptr = register_pill_class(
-                "GeminiPillAlwaysV3",
-                on_pill_mouse_up_always as *const c_void,
-            );
-            let o_ptr =
-                register_pill_class("GeminiPillOnceV3", on_pill_mouse_up_once as *const c_void);
-            let c_ptr = register_pill_class(
-                "GeminiPillCancelV3",
-                on_pill_mouse_up_cancel as *const c_void,
-            );
-            (t_ptr, a_ptr, o_ptr, c_ptr)
-        });
-        (
-            t_cls as Id,
-            always_cls as Id,
-            once_cls as Id,
-            cancel_cls as Id,
-        )
-    }
-
-    /// Strictly confine `(target_x, target_y)` onto Gemini's own display AND inside
-    /// Gemini's window bounds so dragging on another monitor earlier never causes
-    /// future popups to land on the wrong display.
-    unsafe fn clamp_to_gemini_window(
-        target_x: f64,
-        target_y: f64,
-        panel_h: f64,
-        gem_frame: NSRect,
-    ) -> NSPoint {
-        unsafe {
-            let gem_cx = gem_frame.origin.x + gem_frame.size.width / 2.0;
-            let gem_cy = gem_frame.origin.y + gem_frame.size.height / 2.0;
-
-            let (min_wx, max_wx) = if gem_frame.size.width > PANEL_W + 24.0 {
-                (
-                    gem_frame.origin.x + 12.0,
-                    gem_frame.origin.x + gem_frame.size.width - PANEL_W - 12.0,
-                )
-            } else {
-                let centered = gem_cx - PANEL_W / 2.0;
-                (centered, centered)
-            };
-            let (min_wy, max_wy) = if gem_frame.size.height > panel_h + 24.0 {
-                (
-                    gem_frame.origin.y + 12.0,
-                    gem_frame.origin.y + gem_frame.size.height - panel_h - 12.0,
-                )
-            } else {
-                (gem_frame.origin.y + 8.0, gem_frame.origin.y + 8.0)
-            };
-
-            let mut x = target_x.clamp(min_wx, max_wx);
-            let mut y = target_y.clamp(min_wy, max_wy);
-
-            let screens = send_id(cls("NSScreen"), sel("screens"));
-            if !screens.is_null() {
-                let count = send_usize(screens, sel("count"));
-                for idx in 0..count {
-                    let scr = send_id_usize(screens, sel("objectAtIndex:"), idx);
-                    if scr.is_null() {
-                        continue;
-                    }
-                    let full = send_rect(scr, sel("frame"));
-                    if gem_cx >= full.origin.x
-                        && gem_cx <= full.origin.x + full.size.width
-                        && gem_cy >= full.origin.y
-                        && gem_cy <= full.origin.y + full.size.height
-                    {
-                        let vis = send_rect(scr, sel("visibleFrame"));
-                        if vis.size.width > PANEL_W + 16.0 {
-                            x = x.clamp(
-                                vis.origin.x + 8.0,
-                                vis.origin.x + vis.size.width - PANEL_W - 8.0,
-                            );
-                        }
-                        if vis.size.height > panel_h + 16.0 {
-                            y = y.clamp(
-                                vis.origin.y + 8.0,
-                                vis.origin.y + vis.size.height - panel_h - 8.0,
-                            );
-                        }
-                        break;
-                    }
-                }
-            }
-
-            NSPoint {
-                x: x.round(),
-                y: y.round(),
-            }
-        }
-    }
-
-    unsafe fn clamp_to_visible_screens(x: f64, y: f64, panel_h: f64) -> Option<NSPoint> {
-        unsafe {
-            let screen_cls = cls("NSScreen");
-            let screens = send_id(screen_cls, sel("screens"));
-            if screens.is_null() {
-                return None;
-            }
-            let cx = x + PANEL_W / 2.0;
-            let cy = y + panel_h / 2.0;
-            let count = send_usize(screens, sel("count"));
-            for idx in 0..count {
-                let scr = send_id_usize(screens, sel("objectAtIndex:"), idx);
-                if scr.is_null() {
-                    continue;
-                }
-                let vis = send_rect(scr, sel("visibleFrame"));
-                if cx >= vis.origin.x
-                    && cx <= vis.origin.x + vis.size.width
-                    && cy >= vis.origin.y
-                    && cy <= vis.origin.y + vis.size.height
-                {
-                    return Some(NSPoint {
-                        x: x.max(vis.origin.x + 8.0)
-                            .min(vis.origin.x + vis.size.width - PANEL_W - 8.0)
-                            .round(),
-                        y: y.max(vis.origin.y + 8.0)
-                            .min(vis.origin.y + vis.size.height - panel_h - 8.0)
-                            .round(),
-                    });
-                }
-            }
-            None
-        }
-    }
-
-    unsafe fn resolve_initial_frame(panel_h: f64, gemini_win: Option<HostWindowInfo>) -> NSRect {
-        unsafe {
-            let saved = load_saved_ui_state();
-
-            if let Some(gem) = gemini_win {
-                let anchor_x = gem.frame.origin.x + gem.frame.size.width / 2.0;
-                let anchor_y = gem.frame.origin.y;
-                let default_x = anchor_x - PANEL_W / 2.0;
-                let default_y = anchor_y + GEMINI_BOTTOM_OFFSET_Y;
-                let (raw_x, raw_y) = match saved.and_then(|s| s.rel_dx.zip(s.rel_dy)) {
-                    Some((dx, dy)) => {
-                        let cx = anchor_x + dx as f64;
-                        let cy = anchor_y + dy as f64;
-                        // If a saved offset points outside Gemini's window (e.g. dragged onto a second monitor),
-                        // snap cleanly back to bottom-center above Gemini's input box on Gemini's monitor!
-                        let out_of_bounds_x = cx < gem.frame.origin.x - 48.0
-                            || cx + PANEL_W > gem.frame.origin.x + gem.frame.size.width + 48.0;
-                        let out_of_bounds_y = cy < gem.frame.origin.y - 24.0
-                            || cy + panel_h > gem.frame.origin.y + gem.frame.size.height + 24.0;
-                        if out_of_bounds_x || out_of_bounds_y {
-                            (default_x, default_y)
-                        } else {
-                            (cx, cy)
-                        }
-                    }
-                    None => (default_x, default_y),
-                };
-                let pt = clamp_to_gemini_window(raw_x, raw_y, panel_h, gem.frame);
-                return NSRect {
-                    origin: pt,
-                    size: NSSize {
-                        width: PANEL_W,
-                        height: panel_h,
-                    },
-                };
-            }
-
-            if let Some(s) = saved
-                && let Some(pt) =
-                    clamp_to_visible_screens(s.window_x as f64, s.window_y as f64, panel_h)
-            {
-                return NSRect {
-                    origin: pt,
-                    size: NSSize {
-                        width: PANEL_W,
-                        height: panel_h,
-                    },
-                };
-            }
-
-            let screen_cls = cls("NSScreen");
-            let main_screen = send_id(screen_cls, sel("mainScreen"));
-            let vis = if !main_screen.is_null() {
-                send_rect(main_screen, sel("visibleFrame"))
-            } else {
-                NSRect {
-                    origin: NSPoint { x: 0.0, y: 0.0 },
-                    size: NSSize {
-                        width: 1440.0,
-                        height: 900.0,
-                    },
-                }
-            };
-
-            NSRect {
-                origin: NSPoint {
-                    x: (vis.origin.x + (vis.size.width - PANEL_W) / 2.0).round(),
-                    y: (vis.origin.y + GEMINI_BOTTOM_OFFSET_Y).round(),
-                },
-                size: NSSize {
-                    width: PANEL_W,
-                    height: panel_h,
-                },
-            }
-        }
-    }
-
-    unsafe fn make_label(
-        frame: NSRect,
-        text: &str,
-        font: Id,
-        color: Id,
-        alignment: usize,
-        wrap: bool,
-    ) -> Id {
+    unsafe fn make_label(frame: NSRect, text: &str, font: Id, color: Id, alignment: usize) -> Id {
         unsafe {
             let tf = init_with_frame(send_id(cls("NSTextField"), sel("alloc")), frame);
             send_void_id(tf, sel("setStringValue:"), nsstring(text));
@@ -1423,17 +1100,13 @@ mod macos_ui {
             send_void_id(tf, sel("setFont:"), font);
             send_void_id(tf, sel("setTextColor:"), color);
             send_void_usize(tf, sel("setAlignment:"), alignment);
-            if wrap {
-                send_void_bool(tf, sel("setUsesSingleLineMode:"), NO);
-                send_void_usize(tf, sel("setLineBreakMode:"), 1);
-            } else {
-                send_void_bool(tf, sel("setUsesSingleLineMode:"), YES);
-                send_void_usize(tf, sel("setLineBreakMode:"), 5);
-            }
+            send_void_bool(tf, sel("setUsesSingleLineMode:"), YES);
+            send_void_usize(tf, sel("setLineBreakMode:"), 5);
             tf
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn make_pill_button(
         pill_cls: Id,
         frame: NSRect,
@@ -1442,13 +1115,15 @@ mod macos_ui {
         border_cg: Option<Id>,
         text_color: Id,
         font: Id,
+        action: UiAction,
+        action_map: &mut Vec<(usize, UiAction)>,
     ) -> Id {
         unsafe {
             let pill = init_with_frame(send_id(pill_cls, sel("alloc")), frame);
             send_void_bool(pill, sel("setWantsLayer:"), YES);
             let layer = send_id(pill, sel("layer"));
             if !layer.is_null() {
-                send_void_f64(layer, sel("setCornerRadius:"), 8.0);
+                send_void_f64(layer, sel("setCornerRadius:"), 7.0);
                 send_void_id(layer, sel("setBackgroundColor:"), bg_cg);
                 if let Some(bcg) = border_cg {
                     send_void_f64(layer, sel("setBorderWidth:"), 1.0);
@@ -1459,644 +1134,1109 @@ mod macos_ui {
                 NSRect {
                     origin: NSPoint {
                         x: 0.0,
-                        y: ((frame.size.height - 17.0) / 2.0).floor(),
+                        y: ((frame.size.height - 16.0) / 2.0).floor(),
                     },
                     size: NSSize {
                         width: frame.size.width,
-                        height: 17.0,
+                        height: 16.0,
                     },
                 },
                 title,
                 font,
                 text_color,
                 ALIGN_CENTER,
-                false,
             );
             send_void_id(pill, sel("addSubview:"), lbl);
+            action_map.push((pill as usize, action));
             pill
         }
     }
 
-    pub fn show_macos_panel(req: &ApprovalRequest) -> Result<ApprovalOutcome, String> {
-        DECISION.store(0, Ordering::SeqCst);
-        ACTIVE_PANEL_PTR.store(0, Ordering::SeqCst);
-        PRESSED_PILL_PTR.store(0, Ordering::SeqCst);
+    unsafe fn rebuild_panel_ui(panel: Id, g: &mut MacCompanionGlobal) {
+        unsafe {
+            let app = send_id(cls("NSApplication"), sel("sharedApplication"));
+            let dark = is_dark_mode(app);
+            let (_, pill_cls, drag_cls) = ensure_classes();
+            g.action_map.clear();
+
+            let target_frame =
+                compute_anchored_frame(g.ctrl.mode, g.right_inset, g.bottom_offset, g.last_gem);
+            send_set_frame(panel, target_frame, YES);
+
+            let (w, h) = (target_frame.size.width, target_frame.size.height);
+            let root = init_with_frame(
+                send_id(cls("NSView"), sel("alloc")),
+                NSRect {
+                    origin: NSPoint { x: 0.0, y: 0.0 },
+                    size: NSSize {
+                        width: w,
+                        height: h,
+                    },
+                },
+            );
+            send_void_bool(root, sel("setWantsLayer:"), YES);
+            let root_layer = send_id(root, sel("layer"));
+            if !root_layer.is_null() {
+                let radius = if g.ctrl.mode == PanelMode::Collapsed {
+                    15.0
+                } else {
+                    13.0
+                };
+                send_void_f64(root_layer, sel("setCornerRadius:"), radius);
+                send_void_f64(root_layer, sel("setBorderWidth:"), 1.0);
+                let (bg, border) = if dark {
+                    (
+                        cgcolor(0.114, 0.122, 0.141, 0.97),
+                        cgcolor(0.245, 0.260, 0.300, 1.0),
+                    )
+                } else {
+                    (
+                        cgcolor(0.992, 0.994, 0.998, 0.98),
+                        cgcolor(0.835, 0.851, 0.886, 1.0),
+                    )
+                };
+                send_void_id(root_layer, sel("setBackgroundColor:"), bg);
+                send_void_id(root_layer, sel("setBorderColor:"), border);
+            }
+
+            let fg_primary = if dark {
+                srgb(0.960, 0.968, 0.980, 1.0)
+            } else {
+                srgb(0.080, 0.105, 0.160, 1.0)
+            };
+            let fg_muted = if dark {
+                srgb(0.620, 0.650, 0.705, 1.0)
+            } else {
+                srgb(0.420, 0.450, 0.510, 1.0)
+            };
+            let accent_blue_bg = if dark {
+                cgcolor(0.055, 0.518, 1.0, 1.0)
+            } else {
+                cgcolor(0.0, 0.478, 1.0, 1.0)
+            };
+            let neutral_btn_bg = if dark {
+                cgcolor(0.185, 0.196, 0.224, 1.0)
+            } else {
+                cgcolor(0.935, 0.942, 0.958, 1.0)
+            };
+            let white_fg = srgb(1.0, 1.0, 1.0, 1.0);
+
+            match g.ctrl.mode {
+                PanelMode::Collapsed => {
+                    g.drag_click_expand = true;
+                    let surf = init_with_frame(
+                        send_id(drag_cls, sel("alloc")),
+                        NSRect {
+                            origin: NSPoint { x: 0.0, y: 0.0 },
+                            size: NSSize {
+                                width: w,
+                                height: h,
+                            },
+                        },
+                    );
+                    let badge_txt = format!("◆ Unbox · {}", g.ctrl.snapshot.rules.len());
+                    let lbl = make_label(
+                        NSRect {
+                            origin: NSPoint { x: 8.0, y: 6.0 },
+                            size: NSSize {
+                                width: w - 16.0,
+                                height: 17.0,
+                            },
+                        },
+                        &badge_txt,
+                        sys_font(12.0, 0.28),
+                        fg_primary,
+                        ALIGN_CENTER,
+                    );
+                    send_void_id(surf, sel("addSubview:"), lbl);
+                    send_void_id(root, sel("addSubview:"), surf);
+                }
+                PanelMode::Expanded => {
+                    g.drag_click_expand = false;
+                    // Header (y = 358..398)
+                    let drag_hdr = init_with_frame(
+                        send_id(drag_cls, sel("alloc")),
+                        NSRect {
+                            origin: NSPoint {
+                                x: 0.0,
+                                y: h - 40.0,
+                            },
+                            size: NSSize {
+                                width: w - 76.0,
+                                height: 40.0,
+                            },
+                        },
+                    );
+                    let hdr_lbl = make_label(
+                        NSRect {
+                            origin: NSPoint { x: 14.0, y: 10.0 },
+                            size: NSSize {
+                                width: 240.0,
+                                height: 18.0,
+                            },
+                        },
+                        "◆ gemini-unbox 控制台",
+                        sys_font(13.0, 0.32),
+                        fg_primary,
+                        ALIGN_LEFT,
+                    );
+                    send_void_id(drag_hdr, sel("addSubview:"), hdr_lbl);
+                    send_void_id(root, sel("addSubview:"), drag_hdr);
+
+                    let btn_fold = make_pill_button(
+                        pill_cls,
+                        NSRect {
+                            origin: NSPoint {
+                                x: w - 68.0,
+                                y: h - 33.0,
+                            },
+                            size: NSSize {
+                                width: 54.0,
+                                height: 24.0,
+                            },
+                        },
+                        "收起 −",
+                        neutral_btn_bg,
+                        None,
+                        fg_primary,
+                        sys_font(11.5, 0.22),
+                        UiAction::Collapse,
+                        &mut g.action_map,
+                    );
+                    send_void_id(root, sel("addSubview:"), btn_fold);
+
+                    // Section 1: Recent (y = 252..352)
+                    let sec1_lbl = make_label(
+                        NSRect {
+                            origin: NSPoint { x: 14.0, y: 332.0 },
+                            size: NSSize {
+                                width: w - 28.0,
+                                height: 16.0,
+                            },
+                        },
+                        "最近手动执行 (点 + 加入免确认)",
+                        sys_font(11.2, 0.24),
+                        fg_muted,
+                        ALIGN_LEFT,
+                    );
+                    send_void_id(root, sel("addSubview:"), sec1_lbl);
+
+                    if g.ctrl.snapshot.recent.is_empty() {
+                        let empty = make_label(
+                            NSRect {
+                                origin: NSPoint { x: 14.0, y: 298.0 },
+                                size: NSSize {
+                                    width: w - 28.0,
+                                    height: 16.0,
+                                },
+                            },
+                            "暂无待提权记录 (官方卡片允许后自动记录)",
+                            sys_font(11.5, 0.0),
+                            fg_muted,
+                            ALIGN_LEFT,
+                        );
+                        send_void_id(root, sel("addSubview:"), empty);
+                    } else {
+                        let recent_rows = g.ctrl.snapshot.recent.clone();
+                        for (i, row) in recent_rows.iter().enumerate() {
+                            let ry = 304.0 - (i as f64) * 26.0;
+                            let txt = format!("{}  ({}x)", row.display, row.count);
+                            let lbl = make_label(
+                                NSRect {
+                                    origin: NSPoint { x: 16.0, y: ry },
+                                    size: NSSize {
+                                        width: w - 98.0,
+                                        height: 18.0,
+                                    },
+                                },
+                                &txt,
+                                mono_font(11.5, 0.18),
+                                fg_primary,
+                                ALIGN_LEFT,
+                            );
+                            send_void_id(
+                                lbl,
+                                sel("setToolTip:"),
+                                nsstring(&shorten_home_path(&row.cwd)),
+                            );
+                            send_void_id(root, sel("addSubview:"), lbl);
+
+                            if row.suggested.is_some() {
+                                let btn = make_pill_button(
+                                    pill_cls,
+                                    NSRect {
+                                        origin: NSPoint {
+                                            x: w - 74.0,
+                                            y: ry - 2.0,
+                                        },
+                                        size: NSSize {
+                                            width: 60.0,
+                                            height: 21.0,
+                                        },
+                                    },
+                                    "+ 允许",
+                                    accent_blue_bg,
+                                    None,
+                                    white_fg,
+                                    sys_font(11.0, 0.28),
+                                    UiAction::PromoteRecent(i),
+                                    &mut g.action_map,
+                                );
+                                send_void_id(root, sel("addSubview:"), btn);
+                            } else {
+                                let tag = make_label(
+                                    NSRect {
+                                        origin: NSPoint { x: w - 74.0, y: ry },
+                                        size: NSSize {
+                                            width: 60.0,
+                                            height: 17.0,
+                                        },
+                                    },
+                                    "单次脚本",
+                                    sys_font(10.5, 0.12),
+                                    fg_muted,
+                                    ALIGN_RIGHT,
+                                );
+                                send_void_id(root, sel("addSubview:"), tag);
+                            }
+                        }
+                    }
+
+                    // Section 2: Allowed Rules (y = 122..244)
+                    let (r_start, r_slice_ref, r_pages) = g.ctrl.rules_slice();
+                    let r_slice = r_slice_ref.to_vec();
+                    let sec2_title = if r_pages > 1 {
+                        format!(
+                            "已生效命令白名单 ({}) · {}/{}",
+                            g.ctrl.snapshot.rules.len(),
+                            g.ctrl.rules_page + 1,
+                            r_pages
+                        )
+                    } else {
+                        format!("已生效命令白名单 ({})", g.ctrl.snapshot.rules.len())
+                    };
+                    let sec2_lbl = make_label(
+                        NSRect {
+                            origin: NSPoint { x: 14.0, y: 224.0 },
+                            size: NSSize {
+                                width: w - 90.0,
+                                height: 16.0,
+                            },
+                        },
+                        &sec2_title,
+                        sys_font(11.2, 0.24),
+                        fg_muted,
+                        ALIGN_LEFT,
+                    );
+                    send_void_id(root, sel("addSubview:"), sec2_lbl);
+
+                    if r_pages > 1 {
+                        let prev = make_pill_button(
+                            pill_cls,
+                            NSRect {
+                                origin: NSPoint {
+                                    x: w - 66.0,
+                                    y: 222.0,
+                                },
+                                size: NSSize {
+                                    width: 24.0,
+                                    height: 20.0,
+                                },
+                            },
+                            "‹",
+                            neutral_btn_bg,
+                            None,
+                            fg_primary,
+                            sys_font(12.0, 0.25),
+                            UiAction::RulesPrev,
+                            &mut g.action_map,
+                        );
+                        let next = make_pill_button(
+                            pill_cls,
+                            NSRect {
+                                origin: NSPoint {
+                                    x: w - 38.0,
+                                    y: 222.0,
+                                },
+                                size: NSSize {
+                                    width: 24.0,
+                                    height: 20.0,
+                                },
+                            },
+                            "›",
+                            neutral_btn_bg,
+                            None,
+                            fg_primary,
+                            sys_font(12.0, 0.25),
+                            UiAction::RulesNext,
+                            &mut g.action_map,
+                        );
+                        send_void_id(root, sel("addSubview:"), prev);
+                        send_void_id(root, sel("addSubview:"), next);
+                    }
+
+                    if r_slice.is_empty() {
+                        let empty = make_label(
+                            NSRect {
+                                origin: NSPoint { x: 16.0, y: 194.0 },
+                                size: NSSize {
+                                    width: w - 32.0,
+                                    height: 16.0,
+                                },
+                            },
+                            "暂无白名单规则 (再次允许同一命令时可一键加入)",
+                            sys_font(11.5, 0.0),
+                            fg_muted,
+                            ALIGN_LEFT,
+                        );
+                        send_void_id(root, sel("addSubview:"), empty);
+                    } else {
+                        for (idx, item) in r_slice.iter().enumerate() {
+                            let ry = 196.0 - (idx as f64) * 24.0;
+                            let lbl = make_label(
+                                NSRect {
+                                    origin: NSPoint { x: 16.0, y: ry },
+                                    size: NSSize {
+                                        width: w - 64.0,
+                                        height: 17.0,
+                                    },
+                                },
+                                &truncate_end(&item.display, 34),
+                                mono_font(11.5, 0.18),
+                                fg_primary,
+                                ALIGN_LEFT,
+                            );
+                            send_void_id(root, sel("addSubview:"), lbl);
+
+                            let del = make_pill_button(
+                                pill_cls,
+                                NSRect {
+                                    origin: NSPoint {
+                                        x: w - 42.0,
+                                        y: ry - 2.0,
+                                    },
+                                    size: NSSize {
+                                        width: 28.0,
+                                        height: 20.0,
+                                    },
+                                },
+                                "×",
+                                neutral_btn_bg,
+                                None,
+                                fg_muted,
+                                sys_font(12.5, 0.25),
+                                UiAction::RemoveRule(r_start + idx),
+                                &mut g.action_map,
+                            );
+                            send_void_id(root, sel("addSubview:"), del);
+                        }
+                    }
+
+                    // Section 3: Workspace Roots (y = 12..114)
+                    let (w_start, w_slice_ref, w_pages) = g.ctrl.roots_slice();
+                    let w_slice = w_slice_ref.to_vec();
+                    let sec3_title = if w_pages > 1 {
+                        format!(
+                            "授权工作区目录 ({}) · {}/{}",
+                            g.ctrl.snapshot.roots.len(),
+                            g.ctrl.roots_page + 1,
+                            w_pages
+                        )
+                    } else {
+                        format!("授权工作区目录 ({})", g.ctrl.snapshot.roots.len())
+                    };
+                    let sec3_lbl = make_label(
+                        NSRect {
+                            origin: NSPoint { x: 14.0, y: 92.0 },
+                            size: NSSize {
+                                width: w - 132.0,
+                                height: 16.0,
+                            },
+                        },
+                        &sec3_title,
+                        sys_font(11.2, 0.24),
+                        fg_muted,
+                        ALIGN_LEFT,
+                    );
+                    send_void_id(root, sel("addSubview:"), sec3_lbl);
+
+                    let add_root_btn = make_pill_button(
+                        pill_cls,
+                        NSRect {
+                            origin: NSPoint {
+                                x: w - 70.0,
+                                y: 90.0,
+                            },
+                            size: NSSize {
+                                width: 56.0,
+                                height: 20.0,
+                            },
+                        },
+                        "+ 目录",
+                        neutral_btn_bg,
+                        None,
+                        fg_primary,
+                        sys_font(11.0, 0.24),
+                        UiAction::AddRootDialog,
+                        &mut g.action_map,
+                    );
+                    send_void_id(root, sel("addSubview:"), add_root_btn);
+
+                    if w_pages > 1 {
+                        let prev = make_pill_button(
+                            pill_cls,
+                            NSRect {
+                                origin: NSPoint {
+                                    x: w - 124.0,
+                                    y: 90.0,
+                                },
+                                size: NSSize {
+                                    width: 22.0,
+                                    height: 20.0,
+                                },
+                            },
+                            "‹",
+                            neutral_btn_bg,
+                            None,
+                            fg_primary,
+                            sys_font(12.0, 0.25),
+                            UiAction::RootsPrev,
+                            &mut g.action_map,
+                        );
+                        let next = make_pill_button(
+                            pill_cls,
+                            NSRect {
+                                origin: NSPoint {
+                                    x: w - 98.0,
+                                    y: 90.0,
+                                },
+                                size: NSSize {
+                                    width: 22.0,
+                                    height: 20.0,
+                                },
+                            },
+                            "›",
+                            neutral_btn_bg,
+                            None,
+                            fg_primary,
+                            sys_font(12.0, 0.25),
+                            UiAction::RootsNext,
+                            &mut g.action_map,
+                        );
+                        send_void_id(root, sel("addSubview:"), prev);
+                        send_void_id(root, sel("addSubview:"), next);
+                    }
+
+                    if w_slice.is_empty() {
+                        let empty = make_label(
+                            NSRect {
+                                origin: NSPoint { x: 16.0, y: 62.0 },
+                                size: NSSize {
+                                    width: w - 32.0,
+                                    height: 16.0,
+                                },
+                            },
+                            "暂无授权目录 (点右上 + 目录添加)",
+                            sys_font(11.5, 0.0),
+                            fg_muted,
+                            ALIGN_LEFT,
+                        );
+                        send_void_id(root, sel("addSubview:"), empty);
+                    } else {
+                        for (idx, item) in w_slice.iter().enumerate() {
+                            let ry = 64.0 - (idx as f64) * 24.0;
+                            let lbl = make_label(
+                                NSRect {
+                                    origin: NSPoint { x: 16.0, y: ry },
+                                    size: NSSize {
+                                        width: w - 64.0,
+                                        height: 17.0,
+                                    },
+                                },
+                                &truncate_end(&item.short_display, 34),
+                                mono_font(11.3, 0.16),
+                                fg_primary,
+                                ALIGN_LEFT,
+                            );
+                            send_void_id(lbl, sel("setToolTip:"), nsstring(&item.full_path));
+                            send_void_id(root, sel("addSubview:"), lbl);
+
+                            let del = make_pill_button(
+                                pill_cls,
+                                NSRect {
+                                    origin: NSPoint {
+                                        x: w - 42.0,
+                                        y: ry - 2.0,
+                                    },
+                                    size: NSSize {
+                                        width: 28.0,
+                                        height: 20.0,
+                                    },
+                                },
+                                "×",
+                                neutral_btn_bg,
+                                None,
+                                fg_muted,
+                                sys_font(12.5, 0.25),
+                                UiAction::RemoveRoot(w_start + idx),
+                                &mut g.action_map,
+                            );
+                            send_void_id(root, sel("addSubview:"), del);
+                        }
+                    }
+                }
+            }
+
+            send_void_id(panel, sel("setContentView:"), root);
+        }
+    }
+
+    unsafe fn pick_directory_macos() -> Option<String> {
+        unsafe {
+            let app = send_id(cls("NSApplication"), sel("sharedApplication"));
+            send_void_bool(app, sel("activateIgnoringOtherApps:"), YES);
+            let open_panel = send_id(cls("NSOpenPanel"), sel("openPanel"));
+            if open_panel.is_null() {
+                return None;
+            }
+            send_void_bool(open_panel, sel("setCanChooseFiles:"), NO);
+            send_void_bool(open_panel, sel("setCanChooseDirectories:"), YES);
+            send_void_bool(open_panel, sel("setAllowsMultipleSelection:"), NO);
+            send_void_bool(open_panel, sel("setCanCreateDirectories:"), YES);
+            if send_isize(open_panel, sel("runModal")) != 1 {
+                return None;
+            }
+            let url = send_id(open_panel, sel("URL"));
+            if url.is_null() {
+                return None;
+            }
+            nsstring_to_rust(send_id(url, sel("path")))
+        }
+    }
+
+    unsafe fn set_pill_opacity(pill: Id, opacity: f32) {
+        unsafe {
+            let layer = send_id(pill, sel("layer"));
+            if !layer.is_null() {
+                let f: unsafe extern "C" fn(Id, Sel, f32) = transmute(objc_msgSend as *const ());
+                f(layer, sel("setOpacity:"), opacity);
+            }
+        }
+    }
+
+    unsafe fn is_event_inside_view(view: Id, ev: Id) -> bool {
+        if view.is_null() || ev.is_null() {
+            return false;
+        }
+        unsafe {
+            let win_pt = send_point(ev, sel("locationInWindow"));
+            let conv_fn: unsafe extern "C" fn(Id, Sel, NSPoint, Id) -> NSPoint =
+                transmute(objc_msgSend as *const ());
+            let local = conv_fn(view, sel("convertPoint:fromView:"), win_pt, null_mut());
+            let b = send_rect(view, sel("bounds"));
+            local.x >= -2.0
+                && local.x <= b.size.width + 2.0
+                && local.y >= -2.0
+                && local.y <= b.size.height + 2.0
+        }
+    }
+
+    unsafe extern "C" fn pill_accepts_first_mouse(_this: Id, _cmd: Sel, _ev: Id) -> ObjcBool {
+        YES
+    }
+
+    unsafe extern "C" fn pill_mouse_down(this: Id, _cmd: Sel, _ev: Id) {
+        PRESSED_PILL_PTR.store(this as usize, Ordering::SeqCst);
+        unsafe { set_pill_opacity(this, 0.72) };
+    }
+
+    unsafe extern "C" fn pill_mouse_dragged(this: Id, _cmd: Sel, ev: Id) {
+        if PRESSED_PILL_PTR.load(Ordering::SeqCst) == this as usize {
+            unsafe {
+                let inside = is_event_inside_view(this, ev);
+                set_pill_opacity(this, if inside { 0.72 } else { 1.0 });
+            }
+        }
+    }
+
+    unsafe extern "C" fn pill_mouse_up(this: Id, _cmd: Sel, ev: Id) {
+        let prev = PRESSED_PILL_PTR.swap(0, Ordering::SeqCst);
+        unsafe {
+            set_pill_opacity(this, 1.0);
+            if prev != this as usize || !is_event_inside_view(this, ev) {
+                return;
+            }
+            let panel = PANEL_PTR.load(Ordering::SeqCst) as Id;
+            if panel.is_null() {
+                return;
+            }
+            let Some(lock) = STATE.get() else {
+                return;
+            };
+            let action = {
+                let Ok(g) = lock.lock() else {
+                    return;
+                };
+                g.action_map
+                    .iter()
+                    .find(|(ptr, _)| *ptr == this as usize)
+                    .map(|(_, a)| *a)
+            };
+            let Some(act) = action else {
+                return;
+            };
+            let picked = if act == UiAction::AddRootDialog {
+                pick_directory_macos()
+            } else {
+                None
+            };
+            if let Ok(mut g) = lock.lock()
+                && g.ctrl.handle_action(act, picked)
+            {
+                rebuild_panel_ui(panel, &mut g);
+            }
+        }
+    }
+
+    unsafe extern "C" fn drag_mouse_down(_this: Id, _cmd: Sel, _ev: Id) {
+        let panel = PANEL_PTR.load(Ordering::SeqCst) as Id;
+        if panel.is_null() {
+            return;
+        }
+        unsafe {
+            let mouse = send_point(cls("NSEvent"), sel("mouseLocation"));
+            let frame = send_rect(panel, sel("frame"));
+            if let Some(lock) = STATE.get()
+                && let Ok(mut g) = lock.lock()
+            {
+                g.drag_start_mouse = mouse;
+                g.drag_start_origin = frame.origin;
+                g.dragging_active = true;
+                g.did_drag = false;
+            }
+        }
+    }
+
+    unsafe extern "C" fn drag_mouse_dragged(_this: Id, _cmd: Sel, _ev: Id) {
+        let panel = PANEL_PTR.load(Ordering::SeqCst) as Id;
+        if panel.is_null() {
+            return;
+        }
+        unsafe {
+            let mouse = send_point(cls("NSEvent"), sel("mouseLocation"));
+            if let Some(lock) = STATE.get()
+                && let Ok(mut g) = lock.lock()
+                && g.dragging_active
+            {
+                let dx = mouse.x - g.drag_start_mouse.x;
+                let dy = mouse.y - g.drag_start_mouse.y;
+                if dx.abs() + dy.abs() > 4.0 {
+                    g.did_drag = true;
+                }
+                if g.did_drag {
+                    let (w, h) = mode_dimensions(g.ctrl.mode);
+                    let mut nx = g.drag_start_origin.x + dx;
+                    let mut ny = g.drag_start_origin.y + dy;
+                    if let Some(gem) = g.last_gem {
+                        let min_x = gem.frame.origin.x + 12.0;
+                        let max_x =
+                            (gem.frame.origin.x + gem.frame.size.width - w - 12.0).max(min_x);
+                        let min_y = gem.frame.origin.y + 12.0;
+                        let max_y =
+                            (gem.frame.origin.y + gem.frame.size.height - h - 12.0).max(min_y);
+                        nx = nx.clamp(min_x, max_x);
+                        ny = ny.clamp(min_y, max_y);
+                        g.right_inset =
+                            (gem.frame.origin.x + gem.frame.size.width - (nx + w)).max(8.0);
+                        g.bottom_offset = (ny - gem.frame.origin.y).max(8.0);
+                    }
+                    send_void_point(
+                        panel,
+                        sel("setFrameOrigin:"),
+                        NSPoint {
+                            x: nx.round(),
+                            y: ny.round(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn drag_mouse_up(_this: Id, _cmd: Sel, _ev: Id) {
+        let panel = PANEL_PTR.load(Ordering::SeqCst) as Id;
+        if panel.is_null() {
+            return;
+        }
+        unsafe {
+            let frame = send_rect(panel, sel("frame"));
+            if let Some(lock) = STATE.get()
+                && let Ok(mut g) = lock.lock()
+            {
+                let was_drag = g.did_drag;
+                let expand_on_click = g.drag_click_expand;
+                g.dragging_active = false;
+                g.did_drag = false;
+                if was_drag {
+                    save_anchor_offsets(
+                        g.right_inset.round() as i64,
+                        g.bottom_offset.round() as i64,
+                        Some((frame.origin.x.round() as i64, frame.origin.y.round() as i64)),
+                    );
+                } else if expand_on_click && g.ctrl.handle_action(UiAction::Expand, None) {
+                    rebuild_panel_ui(panel, &mut g);
+                }
+            }
+        }
+    }
+
+    unsafe extern "C" fn on_companion_tick(_this: Id, _cmd: Sel, _timer: Id) {
+        let panel = PANEL_PTR.load(Ordering::SeqCst) as Id;
+        if panel.is_null() {
+            return;
+        }
+        unsafe {
+            let pool = send_id(send_id(cls("NSAutoreleasePool"), sel("alloc")), sel("init"));
+
+            if companion_stop_path().exists() || load_saved_ui_state().hidden {
+                let app = send_id(cls("NSApplication"), sel("sharedApplication"));
+                send_void_id(panel, sel("orderOut:"), null_mut());
+                send_void_id(app, sel("stop:"), null_mut());
+                let mk_ev: unsafe extern "C" fn(
+                    Id,
+                    Sel,
+                    usize,
+                    NSPoint,
+                    usize,
+                    f64,
+                    isize,
+                    Id,
+                    c_short,
+                    isize,
+                    isize,
+                ) -> Id = transmute(objc_msgSend as *const ());
+                let ev = mk_ev(
+                    cls("NSEvent"),
+                    sel(
+                        "otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:",
+                    ),
+                    15,
+                    NSPoint { x: 0.0, y: 0.0 },
+                    0,
+                    0.0,
+                    0,
+                    null_mut(),
+                    0,
+                    0,
+                    0,
+                );
+                if !ev.is_null() {
+                    let post: unsafe extern "C" fn(Id, Sel, Id, ObjcBool) =
+                        transmute(objc_msgSend as *const ());
+                    post(app, sel("postEvent:atStart:"), ev, YES);
+                }
+                send_void(pool, sel("drain"));
+                return;
+            }
+
+            if let Some(lock) = STATE.get()
+                && let Ok(mut g) = lock.lock()
+                && !g.dragging_active
+            {
+                // Sync saved offsets if `ui reset` deleted ui.json
+                let saved = load_saved_ui_state();
+                if (g.right_inset - saved.right_inset as f64).abs() > 1.0
+                    || (g.bottom_offset - saved.bottom_offset as f64).abs() > 1.0
+                {
+                    g.right_inset = saved.right_inset as f64;
+                    g.bottom_offset = saved.bottom_offset as f64;
+                }
+
+                let need_rebuild = g.ctrl.poll_external_changes();
+
+                let (mut cur_gem, mut above) = scan_onscreen_windows(g.locked_win_num);
+                if cur_gem.is_none() && g.locked_win_num > 0 {
+                    let (re_gem, re_above) = scan_onscreen_windows(0);
+                    if re_gem.is_some() {
+                        cur_gem = re_gem;
+                        above = re_above;
+                    }
+                }
+
+                match cur_gem {
+                    Some(gem) => {
+                        g.locked_win_num = gem.window_number;
+                        g.last_gem = Some(gem);
+                        if need_rebuild {
+                            rebuild_panel_ui(panel, &mut g);
+                        }
+                        let expected = compute_anchored_frame(
+                            g.ctrl.mode,
+                            g.right_inset,
+                            g.bottom_offset,
+                            Some(gem),
+                        );
+                        let cur_frame = send_rect(panel, sel("frame"));
+                        if (cur_frame.origin.x - expected.origin.x).abs() > 1.0
+                            || (cur_frame.origin.y - expected.origin.y).abs() > 1.0
+                        {
+                            send_void_point(panel, sel("setFrameOrigin:"), expected.origin);
+                        }
+
+                        if is_occluded_by_front_windows(expected, gem.frame, &above) {
+                            if !g.hidden_by_tracker {
+                                send_void_id(panel, sel("orderOut:"), null_mut());
+                                g.hidden_by_tracker = true;
+                            }
+                        } else if g.hidden_by_tracker {
+                            send_void_isize(panel, sel("setLevel:"), 3);
+                            send_void(panel, sel("orderFrontRegardless"));
+                            g.hidden_by_tracker = false;
+                        }
+                    }
+                    None => {
+                        if need_rebuild {
+                            rebuild_panel_ui(panel, &mut g);
+                        }
+                        if !g.hidden_by_tracker {
+                            send_void_id(panel, sel("orderOut:"), null_mut());
+                            g.hidden_by_tracker = true;
+                        }
+                    }
+                }
+            }
+
+            send_void(pool, sel("drain"));
+        }
+    }
+
+    fn ensure_classes() -> (Id, Id, Id) {
+        let &(t_ptr, pill_ptr, drag_ptr) = CLASSES_ONCE.get_or_init(|| unsafe {
+            let sig_void_id = CString::new("v@:@").unwrap();
+            let sig_first = CString::new("B@:@").unwrap();
+
+            let t_name = CString::new("GeminiCompanionTargetV4").unwrap();
+            let t_cls = objc_allocateClassPair(cls("NSObject"), t_name.as_ptr(), 0);
+            let t_res = if t_cls.is_null() {
+                cls("NSObject") as usize
+            } else {
+                let _ = class_addMethod(
+                    t_cls,
+                    sel("onCompanionTick:"),
+                    on_companion_tick as *const c_void,
+                    sig_void_id.as_ptr(),
+                );
+                objc_registerClassPair(t_cls);
+                t_cls as usize
+            };
+
+            let p_name = CString::new("GeminiActionPillV4").unwrap();
+            let p_cls = objc_allocateClassPair(cls("NSView"), p_name.as_ptr(), 0);
+            let p_res = if p_cls.is_null() {
+                cls("NSView") as usize
+            } else {
+                let _ = class_addMethod(
+                    p_cls,
+                    sel("acceptsFirstMouse:"),
+                    pill_accepts_first_mouse as *const c_void,
+                    sig_first.as_ptr(),
+                );
+                let _ = class_addMethod(
+                    p_cls,
+                    sel("mouseDown:"),
+                    pill_mouse_down as *const c_void,
+                    sig_void_id.as_ptr(),
+                );
+                let _ = class_addMethod(
+                    p_cls,
+                    sel("mouseDragged:"),
+                    pill_mouse_dragged as *const c_void,
+                    sig_void_id.as_ptr(),
+                );
+                let _ = class_addMethod(
+                    p_cls,
+                    sel("mouseUp:"),
+                    pill_mouse_up as *const c_void,
+                    sig_void_id.as_ptr(),
+                );
+                objc_registerClassPair(p_cls);
+                p_cls as usize
+            };
+
+            let d_name = CString::new("GeminiDragSurfaceV4").unwrap();
+            let d_cls = objc_allocateClassPair(cls("NSView"), d_name.as_ptr(), 0);
+            let d_res = if d_cls.is_null() {
+                cls("NSView") as usize
+            } else {
+                let _ = class_addMethod(
+                    d_cls,
+                    sel("acceptsFirstMouse:"),
+                    pill_accepts_first_mouse as *const c_void,
+                    sig_first.as_ptr(),
+                );
+                let _ = class_addMethod(
+                    d_cls,
+                    sel("mouseDown:"),
+                    drag_mouse_down as *const c_void,
+                    sig_void_id.as_ptr(),
+                );
+                let _ = class_addMethod(
+                    d_cls,
+                    sel("mouseDragged:"),
+                    drag_mouse_dragged as *const c_void,
+                    sig_void_id.as_ptr(),
+                );
+                let _ = class_addMethod(
+                    d_cls,
+                    sel("mouseUp:"),
+                    drag_mouse_up as *const c_void,
+                    sig_void_id.as_ptr(),
+                );
+                objc_registerClassPair(d_cls);
+                d_cls as usize
+            };
+
+            (t_res, p_res, d_res)
+        });
+        (t_ptr as Id, pill_ptr as Id, drag_ptr as Id)
+    }
+
+    pub fn run_macos_companion(policy: PolicyConfig) -> Result<(), String> {
+        let lock_path = companion_lock_path();
+        if let Some(parent) = lock_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| format!("failed opening '{}': {}", lock_path.display(), e))?;
+
+        let locked = unsafe { flock(lock_file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+        if locked != 0 {
+            // Another companion instance is already active.
+            return Ok(());
+        }
+        let _ = fs::write(companion_pid_path(), format!("{}\n", std::process::id()));
+
+        let saved = load_saved_ui_state();
+        let ctrl = CompanionController::new(policy);
 
         unsafe {
             let pool = send_id(send_id(cls("NSAutoreleasePool"), sel("alloc")), sel("init"));
             let app = send_id(cls("NSApplication"), sel("sharedApplication"));
             send_void_isize(app, sel("setActivationPolicy:"), 1);
 
-            let dark = is_dark_mode(app);
-            let cmd_display = format_argv_display(&req.argv);
-            let char_len = cmd_display.chars().count();
-            // 3-tier height: compact single row (<=40), 1-line full width (41..=62), 2-line wrapped (>62)
-            let (panel_h, code_h) = if char_len <= 40 {
-                (PANEL_H_COMPACT, 42.0)
-            } else if char_len <= 62 {
-                (PANEL_H_MEDIUM, 54.0)
-            } else {
-                (PANEL_H_WRAPPED, 70.0)
+            let (initial_gem, initial_above) = scan_onscreen_windows(0);
+            let initial_frame = compute_anchored_frame(
+                ctrl.mode,
+                saved.right_inset as f64,
+                saved.bottom_offset as f64,
+                initial_gem,
+            );
+            let initially_visible = match initial_gem {
+                Some(gem) => {
+                    !is_occluded_by_front_windows(initial_frame, gem.frame, &initial_above)
+                }
+                None => false,
             };
 
-            let (initial_gemini, initial_above_rects) = scan_onscreen_windows(0);
-            let frame = resolve_initial_frame(panel_h, initial_gemini);
-            let is_gem_fullscreen =
-                initial_gemini.is_some_and(|g| is_window_fullscreen_on_its_screen(g.frame));
-            let show_immediately = if let Some(gem) = initial_gemini {
-                let occluded = is_occluded_by_front_windows(frame, gem.frame, &initial_above_rects);
-                let anchor_x = gem.frame.origin.x + gem.frame.size.width / 2.0;
-                let anchor_y = gem.frame.origin.y;
-                if let Ok(mut tr) = TRACKER_STATE.lock() {
-                    tr.locked_win_num = gem.window_number;
-                    tr.rel_dx = frame.origin.x - anchor_x;
-                    tr.rel_dy = frame.origin.y - anchor_y;
-                    tr.has_anchor = true;
-                    tr.was_mouse_down = false;
-                    tr.ever_saw_gemini = true;
-                    tr.hidden_by_tracker = occluded;
-                }
-                !occluded
-            } else {
-                let gemini_exists_offscreen = has_any_gemini_window_anywhere();
-                if let Ok(mut tr) = TRACKER_STATE.lock() {
-                    tr.locked_win_num = 0;
-                    tr.has_anchor = false;
-                    tr.was_mouse_down = false;
-                    tr.ever_saw_gemini = gemini_exists_offscreen;
-                    tr.hidden_by_tracker = gemini_exists_offscreen;
-                }
-                !gemini_exists_offscreen
-            };
-
-            // Titled (1) | NonActivatingPanel (128) | FullSizeContentView (32768)
-            let style_mask: usize = (1 << 0) | (1 << 7) | (1 << 15);
+            // Borderless (0) | NonActivatingPanel (1 << 7)
+            let style_mask: usize = 1 << 7;
             let init_panel: unsafe extern "C" fn(Id, Sel, NSRect, usize, usize, ObjcBool) -> Id =
                 transmute(objc_msgSend as *const ());
             let panel = init_panel(
                 send_id(cls("NSPanel"), sel("alloc")),
                 sel("initWithContentRect:styleMask:backing:defer:"),
-                frame,
+                initial_frame,
                 style_mask,
                 2,
                 NO,
             );
             if panel.is_null() {
-                return Err("failed to create macOS NSPanel".to_string());
+                return Err("failed to create macOS companion NSPanel".to_string());
             }
 
-            send_void_isize(panel, sel("setTitleVisibility:"), 1);
-            send_void_bool(panel, sel("setTitlebarAppearsTransparent:"), YES);
-            // Float above Gemini (level 3) ONLY while Gemini is unobstructed; onFollowTick hides when covered!
+            send_void_bool(panel, sel("setOpaque:"), NO);
+            send_void_id(
+                panel,
+                sel("setBackgroundColor:"),
+                send_id(cls("NSColor"), sel("clearColor")),
+            );
+            send_void_bool(panel, sel("setHasShadow:"), YES);
             send_void_bool(panel, sel("setFloatingPanel:"), YES);
             send_void_isize(panel, sel("setLevel:"), 3);
             send_void_bool(panel, sel("setHidesOnDeactivate:"), NO);
             send_void_bool(panel, sel("setBecomesKeyOnlyIfNeeded:"), YES);
-            send_void_bool(panel, sel("setMovableByWindowBackground:"), YES);
-            // CRITICAL FOR MULTI-MONITOR: Do NOT set FullScreenAuxiliary (1 << 8) when Gemini is a normal
-            // desktop window — otherwise clicking a Full-Screen app on Monitor 2 causes macOS WindowServer
-            // to migrate the panel into Monitor 2's corner! Use Stationary (1 << 4) | IgnoresCycle (1 << 6).
-            let collection_behavior: usize = if is_gem_fullscreen {
-                (1 << 8) | (1 << 6)
-            } else {
-                (1 << 4) | (1 << 6)
-            };
-            send_void_usize(panel, sel("setCollectionBehavior:"), collection_behavior);
+            // Stationary | IgnoresCycle prevents jumping across multi-monitor Spaces
+            send_void_usize(panel, sel("setCollectionBehavior:"), (1 << 4) | (1 << 6));
 
-            for btn_idx in 0..=2usize {
-                let std_btn = send_id_usize(panel, sel("standardWindowButton:"), btn_idx);
-                if !std_btn.is_null() {
-                    send_void_bool(std_btn, sel("setHidden:"), YES);
-                }
+            PANEL_PTR.store(panel as usize, Ordering::SeqCst);
+
+            let global = MacCompanionGlobal {
+                ctrl,
+                right_inset: saved.right_inset as f64,
+                bottom_offset: saved.bottom_offset as f64,
+                locked_win_num: initial_gem.map(|g| g.window_number).unwrap_or(0),
+                last_gem: initial_gem,
+                hidden_by_tracker: !initially_visible,
+                drag_start_mouse: NSPoint { x: 0.0, y: 0.0 },
+                drag_start_origin: initial_frame.origin,
+                dragging_active: false,
+                did_drag: false,
+                drag_click_expand: true,
+                action_map: Vec::new(),
+            };
+            let _ = STATE.set(Mutex::new(global));
+            if let Some(lock) = STATE.get()
+                && let Ok(mut g) = lock.lock()
+            {
+                rebuild_panel_ui(panel, &mut g);
             }
 
-            let card_bg = if dark {
-                srgb(0.118, 0.122, 0.137, 1.0)
-            } else {
-                srgb(1.0, 1.0, 1.0, 1.0)
-            };
-            send_void_id(panel, sel("setBackgroundColor:"), card_bg);
-
-            let root_view = init_with_frame(
-                send_id(cls("NSView"), sel("alloc")),
-                NSRect {
-                    origin: NSPoint { x: 0.0, y: 0.0 },
-                    size: NSSize {
-                        width: PANEL_W,
-                        height: panel_h,
-                    },
-                },
-            );
-            send_void_id(panel, sel("setContentView:"), root_view);
-
-            // Top Row: Embedded rounded code container (x=14..542, width=528)
-            let code_box = init_with_frame(
-                send_id(cls("NSView"), sel("alloc")),
-                NSRect {
-                    origin: NSPoint { x: 14.0, y: 52.0 },
-                    size: NSSize {
-                        width: 528.0,
-                        height: code_h,
-                    },
-                },
-            );
-            send_void_bool(code_box, sel("setWantsLayer:"), YES);
-            let code_layer = send_id(code_box, sel("layer"));
-            if !code_layer.is_null() {
-                send_void_f64(code_layer, sel("setCornerRadius:"), 10.0);
-                send_void_f64(code_layer, sel("setBorderWidth:"), 1.0);
-                let (well_bg, well_border) = if dark {
-                    (
-                        cgcolor(0.075, 0.078, 0.090, 1.0),
-                        cgcolor(0.190, 0.198, 0.224, 1.0),
-                    )
-                } else {
-                    (
-                        cgcolor(0.957, 0.961, 0.973, 1.0),
-                        cgcolor(0.894, 0.902, 0.922, 1.0),
-                    )
-                };
-                send_void_id(code_layer, sel("setBackgroundColor:"), well_bg);
-                send_void_id(code_layer, sel("setBorderColor:"), well_border);
-            }
-
-            let prompt_color = if dark {
-                srgb(0.376, 0.647, 0.980, 1.0)
-            } else {
-                srgb(0.0, 0.478, 1.0, 1.0)
-            };
-            let cmd_color = if dark {
-                srgb(0.965, 0.969, 0.976, 1.0)
-            } else {
-                srgb(0.067, 0.094, 0.153, 1.0)
-            };
-
-            let short_cwd = shorten_home_path(&req.cwd);
-            let (cwd_text, cwd_color, cwd_font) = if let Some(ext) = &req.external_path_arg {
-                (
-                    format!("EXT ({}) · {}", ext, short_cwd),
-                    if dark {
-                        srgb(0.984, 0.749, 0.141, 1.0)
-                    } else {
-                        srgb(0.851, 0.467, 0.024, 1.0)
-                    },
-                    sys_font(11.0, 0.23),
-                )
-            } else if !req.cwd_authorized {
-                (
-                    format!("NEW · {}", short_cwd),
-                    if dark {
-                        srgb(0.984, 0.749, 0.141, 1.0)
-                    } else {
-                        srgb(0.851, 0.467, 0.024, 1.0)
-                    },
-                    sys_font(11.0, 0.23),
-                )
-            } else {
-                (
-                    short_cwd,
-                    if dark {
-                        srgb(0.612, 0.639, 0.686, 1.0)
-                    } else {
-                        srgb(0.420, 0.447, 0.502, 1.0)
-                    },
-                    sys_font(11.5, 0.0),
-                )
-            };
-
-            if char_len <= 40 {
-                let dollar_lbl = make_label(
-                    NSRect {
-                        origin: NSPoint { x: 14.0, y: 11.0 },
-                        size: NSSize {
-                            width: 14.0,
-                            height: 20.0,
-                        },
-                    },
-                    "$",
-                    mono_font(13.5, 0.30),
-                    prompt_color,
-                    ALIGN_LEFT,
-                    false,
-                );
-                send_void_id(code_box, sel("addSubview:"), dollar_lbl);
-
-                let cmd_lbl = make_label(
-                    NSRect {
-                        origin: NSPoint { x: 30.0, y: 11.0 },
-                        size: NSSize {
-                            width: 320.0,
-                            height: 20.0,
-                        },
-                    },
-                    &cmd_display,
-                    mono_font(13.5, 0.23),
-                    cmd_color,
-                    ALIGN_LEFT,
-                    false,
-                );
-                send_void_id(cmd_lbl, sel("setToolTip:"), nsstring(&cmd_display));
-                send_void_id(code_box, sel("addSubview:"), cmd_lbl);
-
-                let cwd_lbl = make_label(
-                    NSRect {
-                        origin: NSPoint { x: 354.0, y: 12.0 },
-                        size: NSSize {
-                            width: 160.0,
-                            height: 18.0,
-                        },
-                    },
-                    &cwd_text,
-                    cwd_font,
-                    cwd_color,
-                    ALIGN_RIGHT,
-                    false,
-                );
-                send_void_id(cwd_lbl, sel("setToolTip:"), nsstring(&req.cwd));
-                send_void_id(code_box, sel("addSubview:"), cwd_lbl);
-            } else if char_len <= 62 {
-                let cwd_lbl = make_label(
-                    NSRect {
-                        origin: NSPoint { x: 14.0, y: 31.0 },
-                        size: NSSize {
-                            width: 500.0,
-                            height: 16.0,
-                        },
-                    },
-                    &cwd_text,
-                    cwd_font,
-                    cwd_color,
-                    ALIGN_RIGHT,
-                    false,
-                );
-                send_void_id(cwd_lbl, sel("setToolTip:"), nsstring(&req.cwd));
-                send_void_id(code_box, sel("addSubview:"), cwd_lbl);
-
-                let dollar_lbl = make_label(
-                    NSRect {
-                        origin: NSPoint { x: 14.0, y: 9.0 },
-                        size: NSSize {
-                            width: 14.0,
-                            height: 19.0,
-                        },
-                    },
-                    "$",
-                    mono_font(13.0, 0.30),
-                    prompt_color,
-                    ALIGN_LEFT,
-                    false,
-                );
-                send_void_id(code_box, sel("addSubview:"), dollar_lbl);
-
-                let cmd_lbl = make_label(
-                    NSRect {
-                        origin: NSPoint { x: 30.0, y: 9.0 },
-                        size: NSSize {
-                            width: 484.0,
-                            height: 19.0,
-                        },
-                    },
-                    &cmd_display,
-                    mono_font(13.0, 0.22),
-                    cmd_color,
-                    ALIGN_LEFT,
-                    false,
-                );
-                send_void_id(cmd_lbl, sel("setToolTip:"), nsstring(&cmd_display));
-                send_void_id(code_box, sel("addSubview:"), cmd_lbl);
-            } else {
-                let cwd_lbl = make_label(
-                    NSRect {
-                        origin: NSPoint { x: 14.0, y: 47.0 },
-                        size: NSSize {
-                            width: 500.0,
-                            height: 16.0,
-                        },
-                    },
-                    &cwd_text,
-                    cwd_font,
-                    cwd_color,
-                    ALIGN_RIGHT,
-                    false,
-                );
-                send_void_id(cwd_lbl, sel("setToolTip:"), nsstring(&req.cwd));
-                send_void_id(code_box, sel("addSubview:"), cwd_lbl);
-
-                let dollar_lbl = make_label(
-                    NSRect {
-                        origin: NSPoint { x: 14.0, y: 26.0 },
-                        size: NSSize {
-                            width: 14.0,
-                            height: 18.0,
-                        },
-                    },
-                    "$",
-                    mono_font(13.0, 0.30),
-                    prompt_color,
-                    ALIGN_LEFT,
-                    false,
-                );
-                send_void_id(code_box, sel("addSubview:"), dollar_lbl);
-
-                let cmd_lbl = make_label(
-                    NSRect {
-                        origin: NSPoint { x: 30.0, y: 8.0 },
-                        size: NSSize {
-                            width: 484.0,
-                            height: 36.0,
-                        },
-                    },
-                    &cmd_display,
-                    mono_font(13.0, 0.20),
-                    cmd_color,
-                    ALIGN_LEFT,
-                    true,
-                );
-                send_void_id(cmd_lbl, sel("setToolTip:"), nsstring(&cmd_display));
-                send_void_id(code_box, sel("addSubview:"), cmd_lbl);
-            }
-
-            send_void_id(root_view, sel("addSubview:"), code_box);
-
-            // Shells, script interpreters & dynamic runners strictly allow one-time execution only
-            // (hide both Scope dropdown and Always Allow button).
-            let can_always_allow =
-                !req.scope_labels.is_empty() && !crate::policy::is_script_or_shell_argv(&req.argv);
-
-            let (target_cls, always_cls, once_cls, cancel_cls) = ensure_ui_classes();
+            let (target_cls, _, _) = ensure_classes();
             let target = send_id(send_id(target_cls, sel("alloc")), sel("init"));
-
-            let popup: Id = if can_always_allow {
-                let init_popup: unsafe extern "C" fn(Id, Sel, NSRect, ObjcBool) -> Id =
-                    transmute(objc_msgSend as *const ());
-                let p = init_popup(
-                    send_id(cls("NSPopUpButton"), sel("alloc")),
-                    sel("initWithFrame:pullsDown:"),
-                    NSRect {
-                        origin: NSPoint { x: 12.0, y: 13.0 },
-                        size: NSSize {
-                            width: 160.0,
-                            height: 28.0,
-                        },
-                    },
-                    NO,
-                );
-                send_void_id(p, sel("setFont:"), sys_font(12.0, 0.0));
-                for item in &req.scope_labels {
-                    let clean = if let Some(inner) = item
-                        .strip_prefix("Always: prefix \"")
-                        .or_else(|| item.strip_prefix("Always: any \""))
-                        .and_then(|s| s.strip_suffix('"'))
-                    {
-                        format!("Scope: {}", inner)
-                    } else if item.starts_with("Always: exact ") {
-                        "Scope: Exact command".to_string()
-                    } else {
-                        item.clone()
-                    };
-                    send_void_id(p, sel("addItemWithTitle:"), nsstring(&clean));
-                }
-                send_void_isize(p, sel("selectItemAtIndex:"), 0);
-                // Shrink Scope dropdown snugly to its content width (clamped 118..190pt)
-                send_void(p, sel("sizeToFit"));
-                let fitted = send_rect(p, sel("frame"));
-                send_void_rect(
-                    p,
-                    sel("setFrame:"),
-                    NSRect {
-                        origin: NSPoint { x: 12.0, y: 13.0 },
-                        size: NSSize {
-                            width: fitted.size.width.clamp(118.0, 190.0),
-                            height: 28.0,
-                        },
-                    },
-                );
-                send_void_id(root_view, sel("addSubview:"), p);
-                p
-            } else {
-                let note_color = if dark {
-                    srgb(0.612, 0.639, 0.686, 1.0)
-                } else {
-                    srgb(0.420, 0.447, 0.502, 1.0)
-                };
-                let note_lbl = make_label(
-                    NSRect {
-                        origin: NSPoint { x: 16.0, y: 18.0 },
-                        size: NSSize {
-                            width: 320.0,
-                            height: 17.0,
-                        },
-                    },
-                    "Script / shell · one-time approval only",
-                    sys_font(11.5, 0.12),
-                    note_color,
-                    ALIGN_LEFT,
-                    false,
-                );
-                send_void_id(root_view, sel("addSubview:"), note_lbl);
-                null_mut()
-            };
-
-            let font_med = sys_font(12.5, 0.23);
-            let font_semi = sys_font(12.5, 0.32);
-
-            let cancel_bg = if dark {
-                cgcolor(0.173, 0.176, 0.196, 1.0)
-            } else {
-                cgcolor(0.949, 0.953, 0.965, 1.0)
-            };
-            let cancel_fg = if dark {
-                srgb(0.686, 0.702, 0.737, 1.0)
-            } else {
-                srgb(0.345, 0.376, 0.427, 1.0)
-            };
-            let cancel_x = if can_always_allow { 240.0 } else { 356.0 };
-            let btn_cancel = make_pill_button(
-                cancel_cls,
-                NSRect {
-                    origin: NSPoint {
-                        x: cancel_x,
-                        y: 12.0,
-                    },
-                    size: NSSize {
-                        width: 76.0,
-                        height: 30.0,
-                    },
-                },
-                "Cancel",
-                cancel_bg,
-                None,
-                cancel_fg,
-                font_med,
-            );
-            send_void_id(root_view, sel("addSubview:"), btn_cancel);
-
-            if can_always_allow {
-                let always_bg = if dark {
-                    cgcolor(0.173, 0.176, 0.196, 1.0)
-                } else {
-                    cgcolor(1.0, 1.0, 1.0, 1.0)
-                };
-                let always_border = if dark {
-                    cgcolor(0.275, 0.286, 0.322, 1.0)
-                } else {
-                    cgcolor(0.816, 0.835, 0.867, 1.0)
-                };
-                let always_fg = if dark {
-                    srgb(0.957, 0.961, 0.969, 1.0)
-                } else {
-                    srgb(0.118, 0.149, 0.196, 1.0)
-                };
-                let btn_always = make_pill_button(
-                    always_cls,
-                    NSRect {
-                        origin: NSPoint { x: 324.0, y: 12.0 },
-                        size: NSSize {
-                            width: 108.0,
-                            height: 30.0,
-                        },
-                    },
-                    "Always Allow",
-                    always_bg,
-                    Some(always_border),
-                    always_fg,
-                    font_med,
-                );
-                send_void_id(root_view, sel("addSubview:"), btn_always);
-            }
-
-            // Allow Once (PRIMARY highlighted Apple Blue pill on far right — safe default!)
-            let once_bg = if dark {
-                cgcolor(0.039, 0.518, 1.0, 1.0)
-            } else {
-                cgcolor(0.0, 0.478, 1.0, 1.0)
-            };
-            let once_fg = srgb(1.0, 1.0, 1.0, 1.0);
-            let btn_once = make_pill_button(
-                once_cls,
-                NSRect {
-                    origin: NSPoint { x: 440.0, y: 12.0 },
-                    size: NSSize {
-                        width: 102.0,
-                        height: 30.0,
-                    },
-                },
-                "Allow Once",
-                once_bg,
-                None,
-                once_fg,
-                font_semi,
-            );
-            send_void_id(root_view, sel("addSubview:"), btn_once);
-
-            // Hidden Esc -> Cancel and Return -> Allow Once shortcuts when panel is focused
-            let set_action: unsafe extern "C" fn(Id, Sel, Sel) =
-                transmute(objc_msgSend as *const ());
-            for (equiv, action_sel) in [("\x1b", sel("onCancel:")), ("\r", sel("onAllowOnce:"))] {
-                let hk = init_with_frame(
-                    send_id(cls("NSButton"), sel("alloc")),
-                    NSRect {
-                        origin: NSPoint {
-                            x: -100.0,
-                            y: -100.0,
-                        },
-                        size: NSSize {
-                            width: 1.0,
-                            height: 1.0,
-                        },
-                    },
-                );
-                send_void_id(hk, sel("setTarget:"), target);
-                set_action(hk, sel("setAction:"), action_sel);
-                send_void_id(hk, sel("setKeyEquivalent:"), nsstring(equiv));
-                send_void_id(root_view, sel("addSubview:"), hk);
-            }
-
-            ACTIVE_PANEL_PTR.store(panel as usize, Ordering::SeqCst);
-
             let sched_timer: unsafe extern "C" fn(Id, Sel, f64, Id, Sel, Id, ObjcBool) -> Id =
                 transmute(objc_msgSend as *const ());
-            let follow_timer = sched_timer(
+            let timer = sched_timer(
                 cls("NSTimer"),
                 sel("scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:"),
-                0.08,
+                0.35,
                 target,
-                sel("onFollowTick:"),
+                sel("onCompanionTick:"),
                 null_mut(),
                 YES,
             );
 
-            if show_immediately {
+            if initially_visible {
                 send_void(panel, sel("orderFrontRegardless"));
             }
 
-            // Stay open indefinitely until the user explicitly chooses Allow Once / Always Allow / Cancel
             send_void(app, sel("run"));
 
-            ACTIVE_PANEL_PTR.store(0, Ordering::SeqCst);
-            if !follow_timer.is_null() {
-                send_void(follow_timer, sel("invalidate"));
+            if !timer.is_null() {
+                send_void(timer, sel("invalidate"));
             }
-
-            let selected_idx = if !popup.is_null() {
-                send_isize(popup, sel("indexOfSelectedItem")).max(0) as usize
-            } else {
-                0
-            };
-            let final_frame = send_rect(panel, sel("frame"));
-            let locked_num = TRACKER_STATE.lock().map(|t| t.locked_win_num).unwrap_or(0);
-            if let Some(gem) = scan_onscreen_windows(locked_num).0 {
-                let safe_pt = clamp_to_gemini_window(
-                    final_frame.origin.x,
-                    final_frame.origin.y,
-                    final_frame.size.height,
-                    gem.frame,
-                );
-                let ax = gem.frame.origin.x + gem.frame.size.width / 2.0;
-                let ay = gem.frame.origin.y;
-                save_window_position_with_rel(
-                    safe_pt.x.round() as i64,
-                    safe_pt.y.round() as i64,
-                    Some((
-                        (safe_pt.x - ax).round() as i64,
-                        (safe_pt.y - ay).round() as i64,
-                    )),
-                );
-            } else {
-                save_window_position_with_rel(
-                    final_frame.origin.x.round() as i64,
-                    final_frame.origin.y.round() as i64,
-                    None,
-                );
-            }
-
-            send_void_id(panel, sel("orderOut:"), null_mut());
             send_void(pool, sel("drain"));
-
-            let choice = match DECISION.load(Ordering::SeqCst) {
-                1 if can_always_allow => UserChoice::AlwaysAllow,
-                2 => UserChoice::AllowOnce,
-                _ => UserChoice::Cancel,
-            };
-
-            Ok(ApprovalOutcome {
-                choice,
-                scope_index: selected_idx,
-            })
         }
+
+        let _ = fs::remove_file(companion_pid_path());
+        drop(lock_file);
+        Ok(())
     }
 }
 
 #[cfg(windows)]
 mod win32_ui {
     use super::{
-        ApprovalOutcome, ApprovalRequest, UserChoice, format_argv_display, load_saved_position,
-        save_window_position_with_rel, shorten_home_path,
+        CompanionController, PanelMode, UiAction, companion_stop_path, load_saved_ui_state,
+        save_anchor_offsets, truncate_end,
     };
+    use crate::policy::PolicyConfig;
     use std::ffi::c_void;
     use std::ptr::{null, null_mut};
-    use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
-    use std::thread;
+    use std::sync::{Mutex, OnceLock};
 
     type Hwnd = *mut c_void;
     type Hinstance = *mut c_void;
@@ -2104,6 +2244,16 @@ mod win32_ui {
     type Hfont = *mut c_void;
     type Hbrush = *mut c_void;
     type Hcursor = *mut c_void;
+    type Hrgn = *mut c_void;
+    type Handle = *mut c_void;
+
+    const COLLAPSED_W: i32 = 120;
+    const COLLAPSED_H: i32 = 32;
+    const EXPANDED_W: i32 = 368;
+    const EXPANDED_H: i32 = 412;
+
+    const TIMER_ID_POLL: usize = 7001;
+    const ERROR_ALREADY_EXISTS: u32 = 183;
 
     #[repr(C)]
     #[derive(Copy, Clone, Default)]
@@ -2115,7 +2265,7 @@ mod win32_ui {
     }
 
     #[repr(C)]
-    #[derive(Copy, Clone)]
+    #[derive(Copy, Clone, Default)]
     struct Point {
         x: i32,
         y: i32,
@@ -2148,9 +2298,59 @@ mod win32_ui {
         h_icon_sm: *mut c_void,
     }
 
+    #[repr(C)]
+    struct BrowseInfoW {
+        hwnd_owner: Hwnd,
+        pidl_root: *const c_void,
+        psz_display_name: *mut u16,
+        lpsz_title: *const u16,
+        ul_flags: u32,
+        lpfn: Option<unsafe extern "system" fn(Hwnd, u32, isize, isize) -> i32>,
+        l_param: isize,
+        i_image: i32,
+    }
+
+    struct WinEnumCtx {
+        my_pid: u32,
+        locked_hwnd: usize,
+        found_hwnd: usize,
+        found_rect: Option<Rect>,
+        above_rects: Vec<Rect>,
+    }
+
+    struct WinCompanionGlobal {
+        ctrl: CompanionController,
+        hinst: usize,
+        ui_font: usize,
+        mono_font: usize,
+        right_inset: i32,
+        bottom_offset: i32,
+        locked_gem_hwnd: usize,
+        last_gem_rect: Option<Rect>,
+        hidden_by_tracker: bool,
+        dragging: bool,
+        did_drag: bool,
+        drag_start_pt: Point,
+        drag_start_win: Point,
+        drag_click_expand: bool,
+        children: Vec<usize>,
+        cmd_map: Vec<(usize, UiAction)>,
+    }
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetModuleHandleW(name: *const u16) -> Hinstance;
+        fn CreateMutexW(attrs: *mut c_void, initial_owner: i32, name: *const u16) -> Handle;
+        fn GetLastError() -> u32;
+        fn CloseHandle(h: Handle) -> i32;
+        fn GetCurrentProcessId() -> u32;
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+        fn QueryFullProcessImageNameW(
+            proc: Handle,
+            flags: u32,
+            exe_name: *mut u16,
+            size: *mut u32,
+        ) -> i32;
     }
 
     #[link(name = "user32")]
@@ -2171,6 +2371,16 @@ mod win32_ui {
             param: *mut c_void,
         ) -> Hwnd;
         fn ShowWindow(hwnd: Hwnd, cmd_show: i32) -> i32;
+        fn SetWindowPos(
+            hwnd: Hwnd,
+            insert_after: Hwnd,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            flags: u32,
+        ) -> i32;
+        fn SetWindowRgn(hwnd: Hwnd, hrgn: Hrgn, redraw: i32) -> i32;
         fn DestroyWindow(hwnd: Hwnd) -> i32;
         fn DefWindowProcW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
         fn GetMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32) -> i32;
@@ -2178,14 +2388,19 @@ mod win32_ui {
         fn DispatchMessageW(msg: *const Msg) -> isize;
         fn PostQuitMessage(code: i32);
         fn SendMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
-        fn SystemParametersInfoW(
-            action: u32,
-            param: u32,
-            pv_param: *mut c_void,
-            win_ini: u32,
-        ) -> i32;
+        fn SetTimer(hwnd: Hwnd, id: usize, elapse_ms: u32, func: *const c_void) -> usize;
+        fn KillTimer(hwnd: Hwnd, id: usize) -> i32;
         fn GetWindowRect(hwnd: Hwnd, rect: *mut Rect) -> i32;
+        fn GetCursorPos(pt: *mut Point) -> i32;
+        fn SetCapture(hwnd: Hwnd) -> Hwnd;
+        fn ReleaseCapture() -> i32;
         fn LoadCursorW(instance: Hinstance, cursor_name: *const u16) -> Hcursor;
+        fn EnumWindows(cb: unsafe extern "system" fn(Hwnd, isize) -> i32, lparam: isize) -> i32;
+        fn IsWindowVisible(hwnd: Hwnd) -> i32;
+        fn IsIconic(hwnd: Hwnd) -> i32;
+        fn GetWindowTextW(hwnd: Hwnd, buf: *mut u16, max_count: i32) -> i32;
+        fn GetWindowThreadProcessId(hwnd: Hwnd, pid: *mut u32) -> u32;
+        fn InvalidateRect(hwnd: Hwnd, rect: *const Rect, erase: i32) -> i32;
     }
 
     #[link(name = "gdi32")]
@@ -2206,73 +2421,818 @@ mod win32_ui {
             i_pitch_and_family: u32,
             psz_face_name: *const u16,
         ) -> Hfont;
+        fn CreateSolidBrush(color: u32) -> Hbrush;
+        fn CreateRoundRectRgn(x1: i32, y1: i32, x2: i32, y2: i32, w: i32, h: i32) -> Hrgn;
         fn DeleteObject(obj: *mut c_void) -> i32;
     }
 
-    static WIN_CHOICE: AtomicI32 = AtomicI32::new(0);
-    static WIN_COMBO_HWND: AtomicUsize = AtomicUsize::new(0);
-    static WIN_SCOPE_IDX: AtomicUsize = AtomicUsize::new(0);
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHBrowseForFolderW(bi: *const BrowseInfoW) -> *mut c_void;
+        fn SHGetPathFromIDListW(pidl: *const c_void, psz_path: *mut u16) -> i32;
+    }
 
-    const ID_ALWAYS: usize = 101;
-    const ID_ONCE: usize = 102;
-    const ID_CANCEL: usize = 2;
-    const ID_COMBO: usize = 103;
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut c_void, coinit: u32) -> i32;
+        fn CoTaskMemFree(pv: *mut c_void);
+    }
+
+    static WIN_STATE: OnceLock<Mutex<WinCompanionGlobal>> = OnceLock::new();
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    unsafe extern "system" fn wnd_proc(
+    fn mode_dims(mode: PanelMode) -> (i32, i32) {
+        match mode {
+            PanelMode::Collapsed => (COLLAPSED_W, COLLAPSED_H),
+            PanelMode::Expanded => (EXPANDED_W, EXPANDED_H),
+        }
+    }
+
+    fn rect_intersection(a: Rect, b: Rect) -> i64 {
+        let x1 = a.left.max(b.left) as i64;
+        let y1 = a.top.max(b.top) as i64;
+        let x2 = a.right.min(b.right) as i64;
+        let y2 = a.bottom.min(b.bottom) as i64;
+        if x2 > x1 && y2 > y1 {
+            (x2 - x1) * (y2 - y1)
+        } else {
+            0
+        }
+    }
+
+    fn is_occluded_win(panel_r: Rect, gem_r: Rect, above: &[Rect]) -> bool {
+        let gem_area =
+            ((gem_r.right - gem_r.left).max(1) as i64) * ((gem_r.bottom - gem_r.top).max(1) as i64);
+        for r in above {
+            if rect_intersection(*r, panel_r) > 16
+                || rect_intersection(*r, gem_r) > (gem_area * 55 / 100)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn compute_win_rect(
+        mode: PanelMode,
+        right_inset: i32,
+        bottom_offset: i32,
+        gem: Option<Rect>,
+    ) -> Rect {
+        let (w, h) = mode_dims(mode);
+        if let Some(g) = gem {
+            let raw_x = g.right - right_inset - w;
+            let raw_y = g.bottom - bottom_offset - h;
+            let min_x = g.left + 12;
+            let max_x = (g.right - w - 12).max(min_x);
+            let min_y = g.top + 12;
+            let max_y = (g.bottom - h - 12).max(min_y);
+            let x = raw_x.clamp(min_x, max_x);
+            let y = raw_y.clamp(min_y, max_y);
+            return Rect {
+                left: x,
+                top: y,
+                right: x + w,
+                bottom: y + h,
+            };
+        }
+        let saved = load_saved_ui_state();
+        let x = saved.window_x.unwrap_or(1100) as i32;
+        let y = saved.window_y.unwrap_or(720) as i32;
+        Rect {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        }
+    }
+
+    unsafe extern "system" fn enum_windows_proc(hwnd: Hwnd, lparam: isize) -> i32 {
+        unsafe {
+            let ctx = &mut *(lparam as *mut WinEnumCtx);
+            if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+                return 1;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == ctx.my_pid {
+                return 1;
+            }
+            let mut r = Rect::default();
+            if GetWindowRect(hwnd, &mut r) == 0 {
+                return 1;
+            }
+            let w = r.right - r.left;
+            let h = r.bottom - r.top;
+            if w < 200 || h < 140 {
+                return 1;
+            }
+
+            if ctx.locked_hwnd != 0 && hwnd as usize == ctx.locked_hwnd {
+                ctx.found_hwnd = hwnd as usize;
+                ctx.found_rect = Some(r);
+                return 0;
+            }
+
+            let mut title_buf = [0u16; 256];
+            let tlen = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), 255);
+            let title = if tlen > 0 {
+                String::from_utf16_lossy(&title_buf[..tlen as usize]).to_ascii_lowercase()
+            } else {
+                String::new()
+            };
+
+            let mut proc_match = false;
+            if pid != 0 {
+                const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+                let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                if !hproc.is_null() {
+                    let mut pbuf = [0u16; 512];
+                    let mut plen: u32 = 512;
+                    if QueryFullProcessImageNameW(hproc, 0, pbuf.as_mut_ptr(), &mut plen) != 0 {
+                        let exe =
+                            String::from_utf16_lossy(&pbuf[..plen as usize]).to_ascii_lowercase();
+                        if exe.contains("gemini") && !exe.contains("gemini-unbox") {
+                            proc_match = true;
+                        }
+                    }
+                    CloseHandle(hproc);
+                }
+            }
+
+            let is_gemini = proc_match || (title.contains("gemini") && !title.contains("unbox"));
+            if is_gemini && ctx.locked_hwnd == 0 && w >= 320 && h >= 240 {
+                ctx.found_hwnd = hwnd as usize;
+                ctx.found_rect = Some(r);
+                return 0;
+            }
+
+            ctx.above_rects.push(r);
+            1
+        }
+    }
+
+    unsafe fn scan_gemini_win(locked_hwnd: usize) -> (usize, Option<Rect>, Vec<Rect>) {
+        unsafe {
+            let my_pid = GetCurrentProcessId();
+            let mut ctx = WinEnumCtx {
+                my_pid,
+                locked_hwnd,
+                found_hwnd: 0,
+                found_rect: None,
+                above_rects: Vec::new(),
+            };
+            EnumWindows(enum_windows_proc, &mut ctx as *mut WinEnumCtx as isize);
+            if ctx.found_rect.is_none() && locked_hwnd != 0 {
+                let mut retry = WinEnumCtx {
+                    my_pid,
+                    locked_hwnd: 0,
+                    found_hwnd: 0,
+                    found_rect: None,
+                    above_rects: Vec::new(),
+                };
+                EnumWindows(enum_windows_proc, &mut retry as *mut WinEnumCtx as isize);
+                return (retry.found_hwnd, retry.found_rect, retry.above_rects);
+            }
+            (ctx.found_hwnd, ctx.found_rect, ctx.above_rects)
+        }
+    }
+
+    unsafe fn pick_directory_win32(owner: Hwnd) -> Option<String> {
+        unsafe {
+            let _ = CoInitializeEx(null_mut(), 2);
+            let mut disp = [0u16; 260];
+            let prompt = wide("选择要授权给 gemini-unbox 的工作区目录:");
+            let bi = BrowseInfoW {
+                hwnd_owner: owner,
+                pidl_root: null(),
+                psz_display_name: disp.as_mut_ptr(),
+                lpsz_title: prompt.as_ptr(),
+                ul_flags: 0x0000_0001 | 0x0000_0040,
+                lpfn: None,
+                l_param: 0,
+                i_image: 0,
+            };
+            let pidl = SHBrowseForFolderW(&bi);
+            if pidl.is_null() {
+                return None;
+            }
+            let mut path_buf = [0u16; 520];
+            let ok = SHGetPathFromIDListW(pidl, path_buf.as_mut_ptr());
+            CoTaskMemFree(pidl);
+            if ok == 0 {
+                return None;
+            }
+            let len = path_buf.iter().position(|&c| c == 0).unwrap_or(0);
+            if len == 0 {
+                None
+            } else {
+                Some(String::from_utf16_lossy(&path_buf[..len]))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn add_ctrl(
+        parent: Hwnd,
+        g: &mut WinCompanionGlobal,
+        cls_name: &str,
+        text: &str,
+        style: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        font: usize,
+        action: Option<UiAction>,
+    ) {
+        const WM_SETFONT: u32 = 0x0030;
+        const WS_CHILD: u32 = 0x4000_0000;
+        const WS_VISIBLE: u32 = 0x1000_0000;
+        unsafe {
+            let id = if let Some(act) = action {
+                let next_id = 1001usize + g.cmd_map.len();
+                g.cmd_map.push((next_id, act));
+                next_id
+            } else {
+                0
+            };
+            let child = CreateWindowExW(
+                0,
+                wide(cls_name).as_ptr(),
+                wide(text).as_ptr(),
+                WS_CHILD | WS_VISIBLE | style,
+                x,
+                y,
+                w,
+                h,
+                parent,
+                id as Hmenu,
+                g.hinst as Hinstance,
+                null_mut(),
+            );
+            if !child.is_null() {
+                SendMessageW(child, WM_SETFONT, font, 1);
+                g.children.push(child as usize);
+            }
+        }
+    }
+
+    unsafe fn rebuild_win32_ui(hwnd: Hwnd, g: &mut WinCompanionGlobal) {
+        const SWP_NOACTIVATE: u32 = 0x0010;
+        const SWP_NOZORDER: u32 = 0x0004;
+        const SS_NOTIFY: u32 = 0x0100;
+
+        unsafe {
+            for ch in g.children.drain(..) {
+                DestroyWindow(ch as Hwnd);
+            }
+            g.cmd_map.clear();
+
+            let r = compute_win_rect(g.ctrl.mode, g.right_inset, g.bottom_offset, g.last_gem_rect);
+            let w = r.right - r.left;
+            let h = r.bottom - r.top;
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                r.left,
+                r.top,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+            let corner = if g.ctrl.mode == PanelMode::Collapsed {
+                16
+            } else {
+                14
+            };
+            let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, corner, corner);
+            if !rgn.is_null() {
+                SetWindowRgn(hwnd, rgn, 1);
+            }
+
+            let ui_f = g.ui_font;
+            let mono_f = g.mono_font;
+
+            match g.ctrl.mode {
+                PanelMode::Collapsed => {
+                    g.drag_click_expand = true;
+                    // Transparent client background handles drag + click directly in parent WndProc!
+                    let txt = format!("◆ Unbox · {}", g.ctrl.snapshot.rules.len());
+                    add_ctrl(hwnd, g, "STATIC", &txt, 0, 12, 7, w - 24, 18, ui_f, None);
+                }
+                PanelMode::Expanded => {
+                    g.drag_click_expand = false;
+                    let _ = SS_NOTIFY;
+                    add_ctrl(
+                        hwnd,
+                        g,
+                        "STATIC",
+                        "◆ gemini-unbox 控制台 (按住顶部可拖动)",
+                        0,
+                        14,
+                        11,
+                        w - 90,
+                        20,
+                        ui_f,
+                        None,
+                    );
+                    add_ctrl(
+                        hwnd,
+                        g,
+                        "BUTTON",
+                        "收起 -",
+                        0,
+                        w - 70,
+                        8,
+                        58,
+                        24,
+                        ui_f,
+                        Some(UiAction::Collapse),
+                    );
+
+                    add_ctrl(
+                        hwnd,
+                        g,
+                        "STATIC",
+                        "最近手动执行 (点 + 加入免确认):",
+                        0,
+                        14,
+                        42,
+                        w - 28,
+                        18,
+                        ui_f,
+                        None,
+                    );
+                    if g.ctrl.snapshot.recent.is_empty() {
+                        add_ctrl(
+                            hwnd,
+                            g,
+                            "STATIC",
+                            "  暂无待提权记录 (官方卡片允许后自动记录)",
+                            0,
+                            14,
+                            68,
+                            w - 28,
+                            18,
+                            ui_f,
+                            None,
+                        );
+                    } else {
+                        let recent = g.ctrl.snapshot.recent.clone();
+                        for (i, row) in recent.iter().enumerate() {
+                            let y = 66 + (i as i32) * 26;
+                            let txt = format!("{} ({}x)", row.display, row.count);
+                            add_ctrl(
+                                hwnd,
+                                g,
+                                "STATIC",
+                                &txt,
+                                0,
+                                16,
+                                y + 2,
+                                w - 98,
+                                20,
+                                mono_f,
+                                None,
+                            );
+                            if row.suggested.is_some() {
+                                add_ctrl(
+                                    hwnd,
+                                    g,
+                                    "BUTTON",
+                                    "+ 允许",
+                                    0,
+                                    w - 74,
+                                    y,
+                                    60,
+                                    22,
+                                    ui_f,
+                                    Some(UiAction::PromoteRecent(i)),
+                                );
+                            } else {
+                                add_ctrl(
+                                    hwnd,
+                                    g,
+                                    "STATIC",
+                                    "单次脚本",
+                                    0,
+                                    w - 74,
+                                    y + 2,
+                                    60,
+                                    20,
+                                    ui_f,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+
+                    let (r_start, r_slice_ref, r_pages) = g.ctrl.rules_slice();
+                    let r_slice = r_slice_ref.to_vec();
+                    let sec2 = if r_pages > 1 {
+                        format!(
+                            "已生效命令白名单 ({}) · {}/{}:",
+                            g.ctrl.snapshot.rules.len(),
+                            g.ctrl.rules_page + 1,
+                            r_pages
+                        )
+                    } else {
+                        format!("已生效命令白名单 ({}):", g.ctrl.snapshot.rules.len())
+                    };
+                    add_ctrl(hwnd, g, "STATIC", &sec2, 0, 14, 152, w - 90, 18, ui_f, None);
+                    if r_pages > 1 {
+                        add_ctrl(
+                            hwnd,
+                            g,
+                            "BUTTON",
+                            "<",
+                            0,
+                            w - 68,
+                            150,
+                            24,
+                            20,
+                            ui_f,
+                            Some(UiAction::RulesPrev),
+                        );
+                        add_ctrl(
+                            hwnd,
+                            g,
+                            "BUTTON",
+                            ">",
+                            0,
+                            w - 40,
+                            150,
+                            24,
+                            20,
+                            ui_f,
+                            Some(UiAction::RulesNext),
+                        );
+                    }
+                    if r_slice.is_empty() {
+                        add_ctrl(
+                            hwnd,
+                            g,
+                            "STATIC",
+                            "  暂无白名单规则 (再次允许同一命令时可一键加入)",
+                            0,
+                            14,
+                            178,
+                            w - 28,
+                            18,
+                            ui_f,
+                            None,
+                        );
+                    } else {
+                        for (idx, item) in r_slice.iter().enumerate() {
+                            let y = 176 + (idx as i32) * 24;
+                            add_ctrl(
+                                hwnd,
+                                g,
+                                "STATIC",
+                                &truncate_end(&item.display, 34),
+                                0,
+                                16,
+                                y + 2,
+                                w - 64,
+                                18,
+                                mono_f,
+                                None,
+                            );
+                            add_ctrl(
+                                hwnd,
+                                g,
+                                "BUTTON",
+                                "×",
+                                0,
+                                w - 42,
+                                y,
+                                28,
+                                20,
+                                ui_f,
+                                Some(UiAction::RemoveRule(r_start + idx)),
+                            );
+                        }
+                    }
+
+                    let (w_start, w_slice_ref, w_pages) = g.ctrl.roots_slice();
+                    let w_slice = w_slice_ref.to_vec();
+                    let sec3 = if w_pages > 1 {
+                        format!(
+                            "授权工作区目录 ({}) · {}/{}:",
+                            g.ctrl.snapshot.roots.len(),
+                            g.ctrl.roots_page + 1,
+                            w_pages
+                        )
+                    } else {
+                        format!("授权工作区目录 ({}):", g.ctrl.snapshot.roots.len())
+                    };
+                    add_ctrl(
+                        hwnd,
+                        g,
+                        "STATIC",
+                        &sec3,
+                        0,
+                        14,
+                        282,
+                        w - 134,
+                        18,
+                        ui_f,
+                        None,
+                    );
+                    add_ctrl(
+                        hwnd,
+                        g,
+                        "BUTTON",
+                        "+ 目录",
+                        0,
+                        w - 70,
+                        280,
+                        56,
+                        22,
+                        ui_f,
+                        Some(UiAction::AddRootDialog),
+                    );
+                    if w_pages > 1 {
+                        add_ctrl(
+                            hwnd,
+                            g,
+                            "BUTTON",
+                            "<",
+                            0,
+                            w - 126,
+                            280,
+                            24,
+                            22,
+                            ui_f,
+                            Some(UiAction::RootsPrev),
+                        );
+                        add_ctrl(
+                            hwnd,
+                            g,
+                            "BUTTON",
+                            ">",
+                            0,
+                            w - 98,
+                            280,
+                            24,
+                            22,
+                            ui_f,
+                            Some(UiAction::RootsNext),
+                        );
+                    }
+                    if w_slice.is_empty() {
+                        add_ctrl(
+                            hwnd,
+                            g,
+                            "STATIC",
+                            "  暂无授权目录 (点右上 + 目录添加)",
+                            0,
+                            14,
+                            310,
+                            w - 28,
+                            18,
+                            ui_f,
+                            None,
+                        );
+                    } else {
+                        for (idx, item) in w_slice.iter().enumerate() {
+                            let y = 308 + (idx as i32) * 24;
+                            add_ctrl(
+                                hwnd,
+                                g,
+                                "STATIC",
+                                &truncate_end(&item.short_display, 34),
+                                0,
+                                16,
+                                y + 2,
+                                w - 64,
+                                18,
+                                mono_f,
+                                None,
+                            );
+                            add_ctrl(
+                                hwnd,
+                                g,
+                                "BUTTON",
+                                "×",
+                                0,
+                                w - 42,
+                                y,
+                                28,
+                                20,
+                                ui_f,
+                                Some(UiAction::RemoveRoot(w_start + idx)),
+                            );
+                        }
+                    }
+                }
+            }
+
+            InvalidateRect(hwnd, null(), 1);
+        }
+    }
+
+    unsafe extern "system" fn companion_wnd_proc(
         hwnd: Hwnd,
         msg: u32,
         wparam: usize,
         lparam: isize,
     ) -> isize {
         const WM_COMMAND: u32 = 0x0111;
-        const WM_CLOSE: u32 = 0x0010;
+        const WM_TIMER: u32 = 0x0113;
+        const WM_LBUTTONDOWN: u32 = 0x0201;
+        const WM_MOUSEMOVE: u32 = 0x0200;
+        const WM_LBUTTONUP: u32 = 0x0202;
         const WM_DESTROY: u32 = 0x0002;
-        const WM_NCHITTEST: u32 = 0x0084;
-        const CB_GETCURSEL: u32 = 0x0147;
+        const SW_HIDE: i32 = 0;
+        const SW_SHOWNOACTIVATE: i32 = 4;
+        const SWP_NOACTIVATE: u32 = 0x0010;
+        const SWP_NOSIZE: u32 = 0x0001;
 
         unsafe {
             match msg {
-                WM_NCHITTEST => {
-                    let hit = DefWindowProcW(hwnd, msg, wparam, lparam);
-                    if hit == 1 { 2 } else { hit }
+                WM_LBUTTONDOWN => {
+                    let mut pt = Point::default();
+                    let mut wr = Rect::default();
+                    GetCursorPos(&mut pt);
+                    GetWindowRect(hwnd, &mut wr);
+                    if let Some(lock) = WIN_STATE.get()
+                        && let Ok(mut g) = lock.lock()
+                    {
+                        g.dragging = true;
+                        g.did_drag = false;
+                        g.drag_start_pt = pt;
+                        g.drag_start_win = Point {
+                            x: wr.left,
+                            y: wr.top,
+                        };
+                    }
+                    SetCapture(hwnd);
+                    0
+                }
+                WM_MOUSEMOVE => {
+                    if let Some(lock) = WIN_STATE.get()
+                        && let Ok(mut g) = lock.lock()
+                        && g.dragging
+                    {
+                        let mut pt = Point::default();
+                        GetCursorPos(&mut pt);
+                        let dx = pt.x - g.drag_start_pt.x;
+                        let dy = pt.y - g.drag_start_pt.y;
+                        if dx.abs() + dy.abs() > 4 {
+                            g.did_drag = true;
+                        }
+                        if g.did_drag {
+                            let (w, h) = mode_dims(g.ctrl.mode);
+                            let mut nx = g.drag_start_win.x + dx;
+                            let mut ny = g.drag_start_win.y + dy;
+                            if let Some(gem) = g.last_gem_rect {
+                                let min_x = gem.left + 12;
+                                let max_x = (gem.right - w - 12).max(min_x);
+                                let min_y = gem.top + 12;
+                                let max_y = (gem.bottom - h - 12).max(min_y);
+                                nx = nx.clamp(min_x, max_x);
+                                ny = ny.clamp(min_y, max_y);
+                                g.right_inset = (gem.right - (nx + w)).max(8);
+                                g.bottom_offset = (gem.bottom - (ny + h)).max(8);
+                            }
+                            SetWindowPos(
+                                hwnd,
+                                -1isize as Hwnd,
+                                nx,
+                                ny,
+                                0,
+                                0,
+                                SWP_NOACTIVATE | SWP_NOSIZE,
+                            );
+                        }
+                    }
+                    0
+                }
+                WM_LBUTTONUP => {
+                    ReleaseCapture();
+                    let mut wr = Rect::default();
+                    GetWindowRect(hwnd, &mut wr);
+                    if let Some(lock) = WIN_STATE.get()
+                        && let Ok(mut g) = lock.lock()
+                        && g.dragging
+                    {
+                        let was_drag = g.did_drag;
+                        let click_expand = g.drag_click_expand;
+                        g.dragging = false;
+                        g.did_drag = false;
+                        if was_drag {
+                            save_anchor_offsets(
+                                g.right_inset as i64,
+                                g.bottom_offset as i64,
+                                Some((wr.left as i64, wr.top as i64)),
+                            );
+                        } else if click_expand && g.ctrl.handle_action(UiAction::Expand, None) {
+                            rebuild_win32_ui(hwnd, &mut g);
+                        }
+                    }
+                    0
                 }
                 WM_COMMAND => {
-                    let id = wparam & 0xFFFF;
-                    if matches!(id, ID_ALWAYS | ID_ONCE | ID_CANCEL) {
-                        let code = match id {
-                            ID_ALWAYS => 1,
-                            ID_ONCE => 2,
-                            _ => 0,
+                    let cmd_id = wparam & 0xFFFF;
+                    let Some(lock) = WIN_STATE.get() else {
+                        return 0;
+                    };
+                    let act = {
+                        let Ok(g) = lock.lock() else {
+                            return 0;
                         };
-                        WIN_CHOICE.store(code, Ordering::SeqCst);
-                        let combo = WIN_COMBO_HWND.load(Ordering::SeqCst) as Hwnd;
-                        if !combo.is_null() {
-                            let sel = SendMessageW(combo, CB_GETCURSEL, 0, 0);
-                            WIN_SCOPE_IDX.store(sel.max(0) as usize, Ordering::SeqCst);
+                        g.cmd_map
+                            .iter()
+                            .find(|(id, _)| *id == cmd_id)
+                            .map(|(_, a)| *a)
+                    };
+                    if let Some(action) = act {
+                        let picked = if action == UiAction::AddRootDialog {
+                            pick_directory_win32(hwnd)
+                        } else {
+                            None
+                        };
+                        if let Ok(mut g) = lock.lock()
+                            && g.ctrl.handle_action(action, picked)
+                        {
+                            rebuild_win32_ui(hwnd, &mut g);
                         }
-                        let mut r = Rect::default();
-                        if GetWindowRect(hwnd, &mut r) != 0 {
-                            save_window_position_with_rel(r.left as i64, r.top as i64, None);
-                        }
+                    }
+                    0
+                }
+                WM_TIMER if wparam == TIMER_ID_POLL => {
+                    if companion_stop_path().exists() || load_saved_ui_state().hidden {
                         DestroyWindow(hwnd);
                         return 0;
                     }
-                    DefWindowProcW(hwnd, msg, wparam, lparam)
-                }
-                WM_CLOSE => {
-                    WIN_CHOICE.store(0, Ordering::SeqCst);
-                    let mut r = Rect::default();
-                    if GetWindowRect(hwnd, &mut r) != 0 {
-                        save_window_position_with_rel(r.left as i64, r.top as i64, None);
+                    if let Some(lock) = WIN_STATE.get()
+                        && let Ok(mut g) = lock.lock()
+                        && !g.dragging
+                    {
+                        let saved = load_saved_ui_state();
+                        g.right_inset = saved.right_inset as i32;
+                        g.bottom_offset = saved.bottom_offset as i32;
+
+                        let need_rebuild = g.ctrl.poll_external_changes();
+                        let (found_h, found_r, above) = scan_gemini_win(g.locked_gem_hwnd);
+                        match found_r {
+                            Some(gem_r) => {
+                                g.locked_gem_hwnd = found_h;
+                                g.last_gem_rect = Some(gem_r);
+                                if need_rebuild {
+                                    rebuild_win32_ui(hwnd, &mut g);
+                                }
+                                let expected = compute_win_rect(
+                                    g.ctrl.mode,
+                                    g.right_inset,
+                                    g.bottom_offset,
+                                    Some(gem_r),
+                                );
+                                let mut cur = Rect::default();
+                                GetWindowRect(hwnd, &mut cur);
+                                if (cur.left - expected.left).abs() > 1
+                                    || (cur.top - expected.top).abs() > 1
+                                {
+                                    SetWindowPos(
+                                        hwnd,
+                                        -1isize as Hwnd,
+                                        expected.left,
+                                        expected.top,
+                                        0,
+                                        0,
+                                        SWP_NOACTIVATE | SWP_NOSIZE,
+                                    );
+                                }
+                                if is_occluded_win(expected, gem_r, &above) {
+                                    if !g.hidden_by_tracker {
+                                        ShowWindow(hwnd, SW_HIDE);
+                                        g.hidden_by_tracker = true;
+                                    }
+                                } else if g.hidden_by_tracker {
+                                    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                                    g.hidden_by_tracker = false;
+                                }
+                            }
+                            None => {
+                                if need_rebuild {
+                                    rebuild_win32_ui(hwnd, &mut g);
+                                }
+                                if !g.hidden_by_tracker {
+                                    ShowWindow(hwnd, SW_HIDE);
+                                    g.hidden_by_tracker = true;
+                                }
+                            }
+                        }
                     }
-                    DestroyWindow(hwnd);
                     0
                 }
                 WM_DESTROY => {
+                    KillTimer(hwnd, TIMER_ID_POLL);
                     PostQuitMessage(0);
                     0
                 }
@@ -2281,112 +3241,46 @@ mod win32_ui {
         }
     }
 
-    pub fn prompt_win32(req: &ApprovalRequest) -> Result<ApprovalOutcome, String> {
-        let req_clone = req.clone();
-        thread::spawn(move || show_win32_on_thread(&req_clone))
-            .join()
-            .map_err(|_| "Win32 approval dialog thread panicked".to_string())?
-    }
-
-    fn show_win32_on_thread(req: &ApprovalRequest) -> Result<ApprovalOutcome, String> {
-        WIN_CHOICE.store(0, Ordering::SeqCst);
-        WIN_SCOPE_IDX.store(0, Ordering::SeqCst);
-
-        const WS_POPUP: u32 = 0x8000_0000;
-        const WS_CAPTION: u32 = 0x00C0_0000;
-        const WS_SYSMENU: u32 = 0x0008_0000;
-        const WS_CHILD: u32 = 0x4000_0000;
-        const WS_VISIBLE: u32 = 0x1000_0000;
-        const WS_TABSTOP: u32 = 0x0001_0000;
-        const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
-        const CBS_DROPDOWNLIST: u32 = 0x0003;
-        const BS_DEFPUSHBUTTON: u32 = 0x0001;
-        const WM_SETFONT: u32 = 0x0030;
-        const CB_ADDSTRING: u32 = 0x0143;
-        const CB_SETCURSEL: u32 = 0x014E;
-        const SPI_GETWORKAREA: u32 = 0x0030;
-        const SW_SHOWNOACTIVATE: i32 = 4;
-
-        const WIN_W: i32 = 572;
-        const WIN_H: i32 = 148;
-
+    pub fn run_win32_companion(policy: PolicyConfig) -> Result<(), String> {
         unsafe {
+            let mutex = CreateMutexW(
+                null_mut(),
+                1,
+                wide("Local\\GeminiUnboxCompanionMutexV1").as_ptr(),
+            );
+            if mutex.is_null() {
+                return Err("failed to create Win32 single-instance mutex".to_string());
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                CloseHandle(mutex);
+                return Ok(());
+            }
+
             let hinst = GetModuleHandleW(null());
-            let class_name = wide("GeminiUnboxApprovalWndV3");
+            let bg_brush = CreateSolidBrush(0x00F9_F7F5);
+            let cls_name = wide("GeminiUnboxCompanionWndV4");
             let wc = WndClassExW {
                 cb_size: std::mem::size_of::<WndClassExW>() as u32,
                 style: 0,
-                lpfn_wnd_proc: wnd_proc,
+                lpfn_wnd_proc: companion_wnd_proc,
                 cb_cls_extra: 0,
                 cb_wnd_extra: 0,
                 h_instance: hinst,
                 h_icon: null_mut(),
                 h_cursor: LoadCursorW(null_mut(), 32512usize as *const u16),
-                hbr_background: 6usize as Hbrush,
+                hbr_background: bg_brush,
                 lpsz_menu_name: null(),
-                lpsz_class_name: class_name.as_ptr(),
+                lpsz_class_name: cls_name.as_ptr(),
                 h_icon_sm: null_mut(),
             };
             let _ = RegisterClassExW(&wc);
 
-            let mut work = Rect {
-                left: 0,
-                top: 0,
-                right: 1920,
-                bottom: 1040,
-            };
-            let _ =
-                SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut work as *mut Rect as *mut c_void, 0);
-
-            let work_w = (work.right - work.left).max(WIN_W);
-            let default_x = work.left + (work_w - WIN_W) / 2;
-            let default_y = (work.bottom - WIN_H - 118).max(work.top + 16);
-
-            let (win_x, win_y) = match load_saved_position() {
-                Some((sx, sy))
-                    if (sx as i32) >= work.left - 40
-                        && (sx as i32) <= work.right - 120
-                        && (sy as i32) >= work.top
-                        && (sy as i32) <= work.bottom - 60 =>
-                {
-                    (sx as i32, sy as i32)
-                }
-                _ => (default_x, default_y),
-            };
-
-            let short_cwd = shorten_home_path(&req.cwd);
-            let title = if let Some(ext) = &req.external_path_arg {
-                wide(&format!("EXT ({}) · {}", ext, short_cwd))
-            } else if !req.cwd_authorized {
-                wide(&format!("NEW · {}", short_cwd))
-            } else {
-                wide(&short_cwd)
-            };
-
-            let hwnd = CreateWindowExW(
-                WS_EX_NOACTIVATE,
-                class_name.as_ptr(),
-                title.as_ptr(),
-                WS_POPUP | WS_CAPTION | WS_SYSMENU,
-                win_x,
-                win_y,
-                WIN_W,
-                WIN_H,
-                null_mut(),
-                null_mut(),
-                hinst,
-                null_mut(),
-            );
-            if hwnd.is_null() {
-                return Err("failed to create Win32 approval window".to_string());
-            }
-
             let ui_font = CreateFontW(
-                -15,
+                -14,
                 0,
                 0,
                 0,
-                400,
+                500,
                 0,
                 0,
                 0,
@@ -2398,7 +3292,7 @@ mod win32_ui {
                 wide("Segoe UI").as_ptr(),
             );
             let mono_font = CreateFontW(
-                -16,
+                -14,
                 0,
                 0,
                 0,
@@ -2414,124 +3308,75 @@ mod win32_ui {
                 wide("Consolas").as_ptr(),
             );
 
-            let static_cls = wide("STATIC");
-            let btn_cls = wide("BUTTON");
-            let combo_cls = wide("COMBOBOX");
+            let saved = load_saved_ui_state();
+            let ctrl = CompanionController::new(policy);
+            let (found_h, found_r, above) = scan_gemini_win(0);
+            let init_r = compute_win_rect(
+                ctrl.mode,
+                saved.right_inset as i32,
+                saved.bottom_offset as i32,
+                found_r,
+            );
+            let initially_vis = match found_r {
+                Some(gr) => !is_occluded_win(init_r, gr, &above),
+                None => false,
+            };
 
-            let cmd_str = wide(&format!("$ {}", format_argv_display(&req.argv)));
-            let lbl_cmd = CreateWindowExW(
-                0,
-                static_cls.as_ptr(),
-                cmd_str.as_ptr(),
-                WS_CHILD | WS_VISIBLE,
-                16,
-                16,
-                524,
-                38,
-                hwnd,
+            const WS_POPUP: u32 = 0x8000_0000;
+            const WS_BORDER: u32 = 0x0080_0000;
+            const WS_EX_TOPMOST: u32 = 0x0000_0008;
+            const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+            const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+            const SW_SHOWNOACTIVATE: i32 = 4;
+
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                cls_name.as_ptr(),
+                wide("gemini-unbox").as_ptr(),
+                WS_POPUP | WS_BORDER,
+                init_r.left,
+                init_r.top,
+                init_r.right - init_r.left,
+                init_r.bottom - init_r.top,
+                null_mut(),
                 null_mut(),
                 hinst,
                 null_mut(),
             );
-            SendMessageW(lbl_cmd, WM_SETFONT, mono_font as usize, 1);
-
-            let can_always_allow =
-                !req.scope_labels.is_empty() && !crate::policy::is_script_or_shell_argv(&req.argv);
-
-            if can_always_allow {
-                let combo = CreateWindowExW(
-                    0,
-                    combo_cls.as_ptr(),
-                    wide("").as_ptr(),
-                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
-                    16,
-                    64,
-                    188,
-                    200,
-                    hwnd,
-                    ID_COMBO as Hmenu,
-                    hinst,
-                    null_mut(),
-                );
-                SendMessageW(combo, WM_SETFONT, ui_font as usize, 1);
-                for label in &req.scope_labels {
-                    let w = wide(label);
-                    SendMessageW(combo, CB_ADDSTRING, 0, w.as_ptr() as isize);
-                }
-                SendMessageW(combo, CB_SETCURSEL, 0, 0);
-                WIN_COMBO_HWND.store(combo as usize, Ordering::SeqCst);
-            } else {
-                WIN_COMBO_HWND.store(0, Ordering::SeqCst);
-                let lbl_note = CreateWindowExW(
-                    0,
-                    static_cls.as_ptr(),
-                    wide("Script / shell · one-time approval only").as_ptr(),
-                    WS_CHILD | WS_VISIBLE,
-                    16,
-                    68,
-                    320,
-                    22,
-                    hwnd,
-                    null_mut(),
-                    hinst,
-                    null_mut(),
-                );
-                SendMessageW(lbl_note, WM_SETFONT, ui_font as usize, 1);
+            if hwnd.is_null() {
+                CloseHandle(mutex);
+                return Err("failed creating Win32 companion window".to_string());
             }
 
-            let cancel_x = if can_always_allow { 244 } else { 356 };
-            let btn_cancel = CreateWindowExW(
-                0,
-                btn_cls.as_ptr(),
-                wide("Cancel").as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                cancel_x,
-                62,
-                78,
-                30,
-                hwnd,
-                ID_CANCEL as Hmenu,
-                hinst,
-                null_mut(),
-            );
-            SendMessageW(btn_cancel, WM_SETFONT, ui_font as usize, 1);
-
-            if can_always_allow {
-                let btn_always = CreateWindowExW(
-                    0,
-                    btn_cls.as_ptr(),
-                    wide("Always Allow").as_ptr(),
-                    WS_CHILD | WS_VISIBLE | WS_TABSTOP,
-                    330,
-                    62,
-                    104,
-                    30,
-                    hwnd,
-                    ID_ALWAYS as Hmenu,
-                    hinst,
-                    null_mut(),
-                );
-                SendMessageW(btn_always, WM_SETFONT, ui_font as usize, 1);
+            let global = WinCompanionGlobal {
+                ctrl,
+                hinst: hinst as usize,
+                ui_font: ui_font as usize,
+                mono_font: mono_font as usize,
+                right_inset: saved.right_inset as i32,
+                bottom_offset: saved.bottom_offset as i32,
+                locked_gem_hwnd: found_h,
+                last_gem_rect: found_r,
+                hidden_by_tracker: !initially_vis,
+                dragging: false,
+                did_drag: false,
+                drag_start_pt: Point::default(),
+                drag_start_win: Point::default(),
+                drag_click_expand: true,
+                children: Vec::new(),
+                cmd_map: Vec::new(),
+            };
+            let _ = WIN_STATE.set(Mutex::new(global));
+            if let Some(lock) = WIN_STATE.get()
+                && let Ok(mut g) = lock.lock()
+            {
+                rebuild_win32_ui(hwnd, &mut g);
             }
 
-            // Allow Once is the primary default button on Windows too!
-            let btn_once = CreateWindowExW(
-                0,
-                btn_cls.as_ptr(),
-                wide("Allow Once").as_ptr(),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
-                442,
-                62,
-                102,
-                30,
-                hwnd,
-                ID_ONCE as Hmenu,
-                hinst,
-                null_mut(),
-            );
-            SendMessageW(btn_once, WM_SETFONT, ui_font as usize, 1);
-
-            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            SetTimer(hwnd, TIMER_ID_POLL, 350, null());
+            if initially_vis {
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
 
             let mut msg = std::mem::zeroed::<Msg>();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -2545,16 +3390,11 @@ mod win32_ui {
             if !mono_font.is_null() {
                 DeleteObject(mono_font);
             }
-
-            let choice = match WIN_CHOICE.load(Ordering::SeqCst) {
-                1 if can_always_allow => UserChoice::AlwaysAllow,
-                2 => UserChoice::AllowOnce,
-                _ => UserChoice::Cancel,
-            };
-            Ok(ApprovalOutcome {
-                choice,
-                scope_index: WIN_SCOPE_IDX.load(Ordering::SeqCst),
-            })
+            if !bg_brush.is_null() {
+                DeleteObject(bg_brush);
+            }
+            CloseHandle(mutex);
+            Ok(())
         }
     }
 }
@@ -2562,34 +3402,52 @@ mod win32_ui {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::history::record_manual_execution;
+    use crate::policy::clean_canonical_path;
+    use std::env;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|x| (*x).to_string()).collect()
+    }
 
     #[test]
-    fn approval_request_and_outcome_json_roundtrip() {
-        let req = ApprovalRequest {
-            argv: vec!["cargo".to_string(), "check".to_string()],
-            cwd: "/Users/test/repo".to_string(),
-            cwd_authorized: false,
-            external_path_arg: None,
-            scope_labels: vec![
-                "Scope: cargo check *".to_string(),
-                "Scope: Exact command".to_string(),
-            ],
+    fn companion_controller_stays_quietly_collapsed_and_promotes_or_revokes_cleanly() {
+        let base = env::temp_dir().join(format!("gemini_unbox_comp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let repo = clean_canonical_path(fs::canonicalize(&repo).unwrap());
+        let policy = PolicyConfig {
+            allowed_roots: Vec::new(),
+            allowlist_path: base.join("allowlist.json"),
         };
-        let encoded = req.to_json().to_json_string();
-        let decoded = ApprovalRequest::from_json(&json::parse(&encoded).unwrap()).unwrap();
-        assert_eq!(decoded.argv, req.argv);
-        assert_eq!(decoded.cwd, req.cwd);
-        assert!(!decoded.cwd_authorized);
-        assert_eq!(decoded.scope_labels.len(), 2);
 
-        let out = ApprovalOutcome {
-            choice: UserChoice::AlwaysAllow,
-            scope_index: 1,
-        };
-        let out_dec =
-            ApprovalOutcome::from_json(&json::parse(&out.to_json().to_json_string()).unwrap())
-                .unwrap();
-        assert_eq!(out_dec.choice, UserChoice::AlwaysAllow);
-        assert_eq!(out_dec.scope_index, 1);
+        let mut ctrl = CompanionController::new(policy.clone());
+        assert_eq!(ctrl.mode, PanelMode::Collapsed);
+
+        // Manual runs update recent counts while keeping the capsule quietly Collapsed
+        let _ = record_manual_execution(&policy, &s(&["cargo", "clippy"]), &repo);
+        let _ = record_manual_execution(&policy, &s(&["cargo", "clippy", "--all-targets"]), &repo);
+
+        assert!(ctrl.poll_external_changes());
+        assert_eq!(ctrl.mode, PanelMode::Collapsed);
+        assert_eq!(ctrl.snapshot.recent.len(), 1);
+        assert_eq!(ctrl.snapshot.recent[0].count, 2);
+
+        // Expanding shows recent command and allows 1-click [+ 允许] promotion
+        assert!(ctrl.handle_action(UiAction::Expand, None));
+        assert_eq!(ctrl.mode, PanelMode::Expanded);
+        assert!(ctrl.handle_action(UiAction::PromoteRecent(0), None));
+        assert!(ctrl.snapshot.recent.is_empty());
+        assert_eq!(ctrl.snapshot.rules.len(), 1);
+        assert_eq!(ctrl.snapshot.roots.len(), 1);
+
+        // Active rule can be revoked via [×] and panel collapsed via [收起 −]
+        assert!(ctrl.handle_action(UiAction::RemoveRule(0), None));
+        assert_eq!(ctrl.snapshot.rules.len(), 0);
+        assert!(ctrl.handle_action(UiAction::Collapse, None));
+        assert_eq!(ctrl.mode, PanelMode::Collapsed);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

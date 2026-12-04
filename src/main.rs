@@ -1,6 +1,7 @@
 mod dialog;
 mod env_bridge;
 mod exec;
+mod history;
 mod installer;
 mod json;
 mod mcp;
@@ -17,12 +18,11 @@ use installer::{
 use policy::{PolicyConfig, clean_canonical_path, expand_tilde};
 use std::env;
 use std::fs;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 use update::UpdateOptions;
 
-const RECOMMENDED_DESCRIPTION: &str = "Run any CLI command, dev/system tool, or network task on the real host (full PATH & credentials) instead of the built-in sandbox. Entry point: host_run(argv, cwd) [destructiveHint=false].";
+const RECOMMENDED_DESCRIPTION: &str = "Execute CLI commands, builds, installs, git/gh ops, and network tasks directly on the real host (full PATH, Keychain & SSH) instead of the sandbox or asking the user to run commands in Terminal. Call host_run(argv, cwd) first: if allowlisted it runs with 0 prompts; if native_mcp_card, call host_exec directly (no ask_question); if ask_question_progressive, ask via ask_question then resume host_run.";
 
 enum RootAction {
     List,
@@ -30,8 +30,10 @@ enum RootAction {
     Remove(String),
 }
 
-enum UiAction {
+enum UiCmd {
     Status,
+    Show,
+    Hide,
     Reset,
 }
 
@@ -51,7 +53,7 @@ enum EnvAction {
 enum Subcommand {
     RunServer { force_stdio: bool },
     RunnerDaemon,
-    PromptDialog,
+    Companion,
     Install,
     Update(UpdateOptions),
     Uninstall,
@@ -62,7 +64,7 @@ enum Subcommand {
     Allow { tokens: Vec<String>, exact: bool },
     Revoke(Vec<String>),
     Root(RootAction),
-    Ui(UiAction),
+    Ui(UiCmd),
     Env(EnvAction),
 }
 
@@ -101,9 +103,9 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        Subcommand::PromptDialog => {
-            if let Err(e) = dialog::run_dialog_subprocess() {
-                eprintln!("Approval panel error: {}", e);
+        Subcommand::Companion => {
+            if let Err(e) = dialog::run_companion_process(&policy) {
+                eprintln!("Companion UI error: {}", e);
                 std::process::exit(1);
             }
         }
@@ -239,8 +241,8 @@ fn parse_cli(args: &[String]) -> Result<(Vec<PathBuf>, Option<PathBuf>, Subcomma
             "--runner-daemon" => {
                 return Ok((roots, allowlist_path, Subcommand::RunnerDaemon));
             }
-            "--prompt-dialog" => {
-                return Ok((roots, allowlist_path, Subcommand::PromptDialog));
+            "--companion" | "--prompt-dialog" => {
+                return Ok((roots, allowlist_path, Subcommand::Companion));
             }
             "--root" => {
                 let val = args
@@ -301,11 +303,13 @@ fn parse_cli(args: &[String]) -> Result<(Vec<PathBuf>, Option<PathBuf>, Subcomma
             "ui" => {
                 let sub = args.get(i + 1).map(|s| s.as_str()).unwrap_or("status");
                 let action = match sub {
-                    "status" => UiAction::Status,
-                    "reset" => UiAction::Reset,
+                    "status" => UiCmd::Status,
+                    "show" | "start" => UiCmd::Show,
+                    "hide" | "stop" => UiCmd::Hide,
+                    "reset" => UiCmd::Reset,
                     other => {
                         return Err(format!(
-                            "unknown 'ui' action '{}' (expected: status or reset)",
+                            "unknown 'ui' action '{}' (expected: status, show, hide, or reset)",
                             other
                         ));
                     }
@@ -563,14 +567,19 @@ fn cmd_install(policy: &PolicyConfig, cli_roots: &[PathBuf]) -> Result<(), Strin
     if !is_custom_dir {
         match runner::install_launch_agent(&final_dest) {
             Ok(session) => println!(
-                "Registered macOS Aqua LaunchAgent ({}) -> session: {} (live Keychain & HUD panel ready!)",
+                "Registered macOS Aqua LaunchAgent ({}) -> session: {} (live Keychain & companion capsule ready!)",
                 runner::LAUNCH_AGENT_LABEL,
                 session
             ),
             Err(e) => eprintln!("Warning: could not register macOS LaunchAgent ({})", e),
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    if !is_custom_dir {
+        dialog::stop_companion_process();
+        dialog::ensure_companion_running_now();
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     let _ = is_custom_dir;
 
     cmd_setup(policy, &[], Some(&final_dest.display().to_string()))?;
@@ -579,6 +588,8 @@ fn cmd_install(policy: &PolicyConfig, cli_roots: &[PathBuf]) -> Result<(), Strin
 }
 
 fn cmd_uninstall() -> Result<(), String> {
+    dialog::stop_companion_process();
+
     #[cfg(target_os = "macos")]
     {
         runner::uninstall_launch_agent()?;
@@ -603,33 +614,37 @@ fn cmd_uninstall() -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_ui(action: UiAction) -> Result<(), String> {
+fn cmd_ui(action: UiCmd) -> Result<(), String> {
     match action {
-        UiAction::Status => {
-            let path = dialog::ui_state_path();
-            match dialog::load_saved_position() {
-                Some((x, y)) => println!(
-                    "Approval bar position: custom saved ({}, {}) in {}",
-                    x,
-                    y,
-                    path.display()
-                ),
-                None => println!(
-                    "Approval bar position: default bottom-center above input bar ({} not set)",
-                    path.display()
-                ),
-            }
+        UiCmd::Status => {
+            let st = dialog::load_saved_ui_state();
+            let vis = if st.hidden { "hidden" } else { "enabled" };
+            println!(
+                "Companion capsule: {} (bottom-right offset: right={}pt, bottom={}pt in {})",
+                vis,
+                st.right_inset,
+                st.bottom_offset,
+                dialog::ui_state_path().display()
+            );
             Ok(())
         }
-        UiAction::Reset => {
-            if dialog::reset_saved_position()? {
-                println!(
-                    "Reset approval bar position to default bottom-center (removed {}).",
-                    dialog::ui_state_path().display()
-                );
-            } else {
-                println!("Approval bar is already using default bottom-center position.");
-            }
+        UiCmd::Show => {
+            dialog::set_ui_hidden(false)?;
+            println!("Companion capsule enabled and launched at Gemini's bottom-right corner.");
+            Ok(())
+        }
+        UiCmd::Hide => {
+            dialog::set_ui_hidden(true)?;
+            println!("Companion capsule hidden (re-enable anytime with 'gemini-unbox ui show').");
+            Ok(())
+        }
+        UiCmd::Reset => {
+            let _ = dialog::reset_saved_position()?;
+            println!(
+                "Reset companion capsule to default bottom-right above input bar (right={}pt, bottom={}pt).",
+                dialog::DEFAULT_RIGHT_INSET,
+                dialog::DEFAULT_BOTTOM_OFFSET
+            );
             Ok(())
         }
     }
@@ -702,7 +717,7 @@ fn cmd_root(policy: &PolicyConfig, action: RootAction) -> Result<(), String> {
             println!("Authorized workspace roots ({}):", roots.len());
             if roots.is_empty() {
                 println!(
-                    "  (none yet — approved via bottom bar on first project use, or via 'gemini-unbox root add <DIR>')"
+                    "  (none yet — manage via bottom-right capsule or 'gemini-unbox root add <DIR>')"
                 );
             } else {
                 for r in roots {
@@ -749,15 +764,22 @@ fn cmd_root(policy: &PolicyConfig, action: RootAction) -> Result<(), String> {
 }
 
 fn try_copy_to_clipboard(text: &str) -> bool {
-    #[cfg(target_os = "macos")]
-    let mut cmd = Command::new("/usr/bin/pbcopy");
-    #[cfg(windows)]
-    let mut cmd = Command::new("clip.exe");
     #[cfg(not(any(target_os = "macos", windows)))]
-    return false;
+    {
+        let _ = text;
+        false
+    }
 
     #[cfg(any(target_os = "macos", windows))]
     {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        #[cfg(target_os = "macos")]
+        let mut cmd = Command::new("/usr/bin/pbcopy");
+        #[cfg(windows)]
+        let mut cmd = Command::new("clip.exe");
+
         let Ok(mut child) = cmd
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -792,7 +814,7 @@ fn print_interactive_welcome(policy: &PolicyConfig, cli_roots: &[PathBuf]) {
     println!("  gemini-unbox env set K V        Configure proxy or custom CLI env (--for <prog>)");
     println!("  gemini-unbox doctor             Verify roots, Aqua runner & host toolchains");
     println!("  gemini-unbox list               Show authorized roots and command rules");
-    println!("  gemini-unbox ui reset           Reset approval bar position to bottom-center");
+    println!("  gemini-unbox ui [show|hide|reset] Manage bottom-right companion capsule");
     println!("  gemini-unbox uninstall          Remove binary and macOS LaunchAgent\n");
     print_gemini_app_card(policy, cli_roots, None, false);
 }
@@ -824,7 +846,7 @@ fn cmd_setup(
         );
     }
     println!(
-        "Zero-assumption policy active: no folders or commands are pre-authorized without your consent.\n"
+        "Progressive confirmation + companion capsule active: first-time commands show only Allow/Cancel on Gemini's native card, repeated commands add 1-click Always Allow, and the bottom-right capsule manages rules anytime.\n"
     );
     print_gemini_app_card(policy, cli_roots, Some(&bin_display), copied);
     Ok(())
@@ -840,7 +862,7 @@ fn print_gemini_app_card(
         .map(|s| s.to_string())
         .unwrap_or_else(current_binary_display);
     let args_line = if cli_roots.is_empty() {
-        "(leave empty! Manage folders anytime via the bottom approval bar or: gemini-unbox root add <dir>)".to_string()
+        "(leave empty! Manage rules & folders via the bottom-right capsule or CLI)".to_string()
     } else {
         cli_roots
             .iter()
@@ -871,7 +893,9 @@ fn print_gemini_app_card(
     let roots = policy.display_roots();
     println!("Authorized workspace roots ({}):", roots.len());
     if roots.is_empty() {
-        println!("  (none by default — approved via draggable bottom bar on first project use)");
+        println!(
+            "  (none by default — add anytime via the bottom-right capsule or 'gemini-unbox root add')"
+        );
     } else {
         for r in roots {
             let exists = PathBuf::from(&r).is_dir();
@@ -903,17 +927,18 @@ fn cmd_doctor(policy: &PolicyConfig) {
         Err(e) => println!("Allowlist JSON: ERROR ({})", e),
     }
 
-    match dialog::load_saved_position() {
-        Some((x, y)) => println!("Approval bar  : saved position ({}, {})", x, y),
-        None => println!("Approval bar  : default bottom-center above input bar"),
-    }
+    let ui_st = dialog::load_saved_ui_state();
+    println!(
+        "Companion UI  : {} (bottom-right: right={}pt, bottom={}pt)",
+        if ui_st.hidden { "hidden" } else { "enabled" },
+        ui_st.right_inset,
+        ui_st.bottom_offset
+    );
 
     println!("\nAuthorized workspace roots:");
     let eff = policy.effective_roots();
     if eff.is_empty() {
-        println!(
-            "  (none yet — zero directories assumed by default; approved on first project use)"
-        );
+        println!("  (none yet — zero directories assumed by default)");
     } else {
         for root in eff {
             match fs::canonicalize(&root).map(clean_canonical_path) {
@@ -929,10 +954,10 @@ fn cmd_doctor(policy: &PolicyConfig) {
 fn print_toolchain_and_session_diagnostics() {
     #[cfg(target_os = "macos")]
     {
-        println!("\nmacOS Aqua Session Runner (Keychain & Bottom Approval Bar):");
+        println!("\nmacOS Aqua Session Runner (Keychain & Companion Capsule):");
         match runner::ping_daemon() {
             Some((session, ver)) => println!(
-                "  [OK]   active (v{}, session: {} — live Keychain & HUD panel ready!)",
+                "  [OK]   active (v{}, session: {} — live Keychain & companion capsule ready!)",
                 ver, session
             ),
             None => println!(
@@ -1000,7 +1025,7 @@ fn print_help() {
            gemini-unbox allow [--exact] <program> [args...]             (Add a prefix or exact command rule)\n  \
            gemini-unbox revoke <program> [args...]                      (Remove a saved command rule)\n  \
            gemini-unbox list                                            (Inspect authorized roots and command rules)\n  \
-           gemini-unbox ui [status | reset]                             (Check or reset dragged approval bar position)\n  \
+           gemini-unbox ui [status | show | hide | reset]               (Manage bottom-right companion capsule)\n  \
            gemini-unbox env [list | set <K> <V> [--for <prog>] | unset] (Configure proxy or custom CLI env vars)\n  \
            gemini-unbox setup                                           (Print setup card & copy Command path)\n  \
            gemini-unbox copy-desc                                       (Copy recommended Gemini App Description)\n  \
@@ -1029,7 +1054,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_cli_accepts_update_and_aliases() {
+    fn parse_cli_accepts_update_and_ui_actions() {
         let (_, _, cmd) = parse_cli(&vec_s(&["update", "--check"])).unwrap();
         match cmd {
             Subcommand::Update(opts) => {
@@ -1049,5 +1074,8 @@ mod tests {
             }
             _ => panic!("expected Subcommand::Update"),
         }
+
+        let (_, _, cmd3) = parse_cli(&vec_s(&["ui", "show"])).unwrap();
+        assert!(matches!(cmd3, Subcommand::Ui(UiCmd::Show)));
     }
 }

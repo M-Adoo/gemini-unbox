@@ -3,11 +3,11 @@
 //! Bridges two critical macOS `Aqua` session capabilities when Gemini Desktop App spawns Local MCP
 //! stdio servers in a `Background` launchd session:
 //! 1. Live `login.keychain-db` access for `gh`, `glab`, `git` credential helpers, and cloud CLIs.
-//! 2. Rendering the native floating `NSPanel` approval bar on the user's active desktop screen.
+//! 2. Hosting the single-instance, non-blocking bottom-right companion capsule (`--companion`)
+//!    inside the user's `Aqua` desktop session.
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use crate::dialog::{ApprovalOutcome, ApprovalRequest, spawn_local_dialog_helper};
     use crate::exec::{ExecResult, run_command_direct};
     use crate::json::{self, JsonValue};
     use crate::policy::{default_config_dir, user_home_dir};
@@ -17,13 +17,25 @@ mod imp {
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
     use std::time::Duration;
 
     pub const LAUNCH_AGENT_LABEL: &str = "io.gemini-unbox.runner";
+    static ACTIVE_EXEC_JOBS: AtomicUsize = AtomicUsize::new(0);
 
-    static DIALOG_LOCK: Mutex<()> = Mutex::new(());
+    struct ActiveJobGuard;
+    impl ActiveJobGuard {
+        fn acquire() -> Self {
+            ACTIVE_EXEC_JOBS.fetch_add(1, Ordering::SeqCst);
+            Self
+        }
+    }
+    impl Drop for ActiveJobGuard {
+        fn drop(&mut self) {
+            ACTIVE_EXEC_JOBS.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
 
     pub fn socket_path() -> PathBuf {
         default_config_dir(&user_home_dir()).join("runner.sock")
@@ -50,6 +62,9 @@ mod imp {
         let listener = UnixListener::bind(&sock)
             .map_err(|e| format!("failed to bind '{}': {}", sock.display(), e))?;
         let _ = fs::set_permissions(&sock, fs::Permissions::from_mode(0o600));
+
+        // Ensure the non-blocking Aqua companion capsule is running unless hidden by user.
+        crate::dialog::spawn_companion_if_enabled();
 
         for stream in listener.incoming().flatten() {
             thread::spawn(move || {
@@ -83,30 +98,31 @@ mod imp {
             return Some(());
         }
 
+        if matches!(req.get("ensure_companion"), Some(JsonValue::Bool(true))) {
+            crate::dialog::spawn_companion_if_enabled();
+            let resp = JsonValue::obj(vec![("ok", JsonValue::Bool(true))]);
+            let _ = writeln!(stream, "{}", resp.to_json_string());
+            let _ = stream.flush();
+            return Some(());
+        }
+
         if matches!(req.get("reload"), Some(JsonValue::Bool(true))) {
             let resp = JsonValue::obj(vec![("ok", JsonValue::Bool(true))]);
             let _ = writeln!(stream, "{}", resp.to_json_string());
             let _ = stream.flush();
-            let _ = fs::remove_file(socket_path());
-            std::process::exit(0);
-        }
-
-        if let Some(dialog_val) = req.get("dialog") {
-            let dialog_req = ApprovalRequest::from_json(dialog_val)?;
-            let _guard = DIALOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-            let resp = match spawn_local_dialog_helper(&dialog_req) {
-                Ok(outcome) => JsonValue::obj(vec![
-                    ("ok", JsonValue::Bool(true)),
-                    ("outcome", outcome.to_json()),
-                ]),
-                Err(err) => JsonValue::obj(vec![
-                    ("ok", JsonValue::Bool(false)),
-                    ("error", JsonValue::str(err)),
-                ]),
-            };
-            let _ = writeln!(stream, "{}", resp.to_json_string());
-            let _ = stream.flush();
+            // Drain any in-flight command (such as self-install invoked via MCP!) before exiting
+            // so its stdout/stderr response is delivered cleanly back to the MCP caller.
+            thread::spawn(|| {
+                for _ in 0..300 {
+                    if ACTIVE_EXEC_JOBS.load(Ordering::SeqCst) == 0 {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                crate::dialog::stop_companion_process();
+                let _ = fs::remove_file(socket_path());
+                std::process::exit(0);
+            });
             return Some(());
         }
 
@@ -122,6 +138,7 @@ mod imp {
             .and_then(|v| v.as_i64())
             .map(|n| n.max(1) as u64);
 
+        let _job_guard = ActiveJobGuard::acquire();
         let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
         let resp = match run_command_direct(&argv, Path::new(cwd), timeout_secs) {
             Ok(res) => JsonValue::obj(vec![
@@ -155,38 +172,28 @@ mod imp {
         Some(())
     }
 
-    pub fn try_prompt_via_daemon(req: &ApprovalRequest) -> Option<Result<ApprovalOutcome, String>> {
+    pub fn try_ensure_companion_via_daemon() -> bool {
         let sock = socket_path();
         if !sock.exists() {
-            return None;
+            return false;
         }
-        let mut stream = UnixStream::connect(&sock).ok()?;
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-        // No read timeout: keep waiting persistently until the user clicks the approval bar.
-        let _ = stream.set_read_timeout(None);
-
-        let payload = JsonValue::obj(vec![("dialog", req.to_json())]);
-        if writeln!(stream, "{}", payload.to_json_string()).is_err() || stream.flush().is_err() {
-            return None;
+        let Ok(mut stream) = UnixStream::connect(&sock) else {
+            return false;
+        };
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let req = JsonValue::obj(vec![("ensure_companion", JsonValue::Bool(true))]);
+        if writeln!(stream, "{}", req.to_json_string()).is_err() || stream.flush().is_err() {
+            return false;
         }
-
         let mut line = String::new();
-        let mut reader = BufReader::new(stream);
-        if reader.read_line(&mut line).ok()? == 0 {
-            return None;
+        if BufReader::new(stream).read_line(&mut line).is_err() {
+            return false;
         }
-        let resp = json::parse(line.trim()).ok()?;
-        if !matches!(resp.get("ok"), Some(JsonValue::Bool(true))) {
-            let err = resp
-                .get("error")
-                .and_then(|v| v.as_str())
-                .unwrap_or("runner daemon dialog failed")
-                .to_string();
-            return Some(Err(err));
-        }
-
-        let outcome = resp.get("outcome").and_then(ApprovalOutcome::from_json)?;
-        Some(Ok(outcome))
+        json::parse(line.trim())
+            .ok()
+            .and_then(|r| r.get("ok").cloned())
+            == Some(JsonValue::Bool(true))
     }
 
     pub fn try_exec_via_daemon(
@@ -301,6 +308,7 @@ mod imp {
     /// Ask an already-running `KeepAlive` Aqua daemon to exit cleanly (or terminate older
     /// daemons lacking `reload`) so `launchd` immediately respawns the new binary in Aqua.
     pub fn reload_running_daemon() -> Option<String> {
+        crate::dialog::stop_companion_process();
         let old_pid = ping_daemon_with_pid().and_then(|(_, _, p)| p);
         let sock = socket_path();
         if let Ok(mut stream) = UnixStream::connect(&sock) {
@@ -339,6 +347,7 @@ mod imp {
     }
 
     pub fn install_launch_agent(binary_path: &Path) -> Result<String, String> {
+        crate::dialog::stop_companion_process();
         let plist = plist_path();
         if let Some(parent) = plist.parent() {
             fs::create_dir_all(parent)
@@ -356,10 +365,12 @@ mod imp {
             .map_err(|e| format!("failed to write '{}': {}", plist.display(), e))?;
         let _ = fs::set_permissions(&plist, fs::Permissions::from_mode(0o644));
 
-        if std::env::var_os("XPC_SERVICE_NAME")
-            .and_then(|v| v.into_string().ok())
-            .is_some_and(|s| s == LAUNCH_AGENT_LABEL)
-        {
+        let inside_runner = std::env::var_os("GEMINI_UNBOX_INSIDE_RUNNER")
+            .is_some_and(|v| v == "1")
+            || std::env::var_os("XPC_SERVICE_NAME")
+                .and_then(|v| v.into_string().ok())
+                .is_some_and(|s| s == LAUNCH_AGENT_LABEL);
+        if inside_runner {
             if let Ok(mut stream) = UnixStream::connect(&sock) {
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                 let req = JsonValue::obj(vec![("reload", JsonValue::Bool(true))]);
@@ -380,8 +391,6 @@ mod imp {
         let service = format!("{}/{}", domain, LAUNCH_AGENT_LABEL);
         let bg_service = format!("user/{}/{}", uid, LAUNCH_AGENT_LABEL);
 
-        // If already registered in gui/<uid>, kickstart -k restarts the new binary cleanly
-        // without unloading the Aqua job.
         if Command::new("/bin/launchctl")
             .args(["kickstart", "-k", &service])
             .stdin(Stdio::null())
@@ -390,7 +399,7 @@ mod imp {
             .status()
             .is_ok_and(|s| s.success())
         {
-            for _ in 0..40 {
+            for _ in 0..60 {
                 if let Some((session, _)) = ping_daemon() {
                     return Ok(session);
                 }
@@ -415,23 +424,35 @@ mod imp {
 
         let _ = fs::remove_file(&sock);
 
-        let boot = Command::new("/bin/launchctl")
-            .args(["bootstrap", &domain])
-            .arg(&plist)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|e| format!("failed to invoke launchctl bootstrap: {}", e))?;
+        let mut last_boot_err = String::new();
+        let mut boot_ok = false;
+        for attempt in 0..6 {
+            if attempt > 0 {
+                thread::sleep(Duration::from_millis(250));
+            }
+            let boot = Command::new("/bin/launchctl")
+                .args(["bootstrap", &domain])
+                .arg(&plist)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .output()
+                .map_err(|e| format!("failed to invoke launchctl bootstrap: {}", e))?;
+            if boot.status.success() {
+                boot_ok = true;
+                break;
+            }
+            last_boot_err = String::from_utf8_lossy(&boot.stderr).trim().to_string();
+            if !last_boot_err.contains("Input/output error") {
+                break;
+            }
+        }
 
-        if !boot.status.success() {
-            let err = String::from_utf8_lossy(&boot.stderr);
+        if !boot_ok {
             let caller_session = query_launchctl_managername();
             return Err(format!(
                 "launchctl bootstrap {} failed (caller session: '{}'): {} — run 'gemini-unbox install' once directly in your macOS GUI Terminal so launchd starts the agent inside your Aqua session",
-                domain,
-                caller_session,
-                err.trim()
+                domain, caller_session, last_boot_err
             ));
         }
 
@@ -453,6 +474,7 @@ mod imp {
     }
 
     pub fn uninstall_launch_agent() -> Result<(), String> {
+        crate::dialog::stop_companion_process();
         if let Ok(uid) = current_uid() {
             let service = format!("gui/{}/{}", uid, LAUNCH_AGENT_LABEL);
             let _ = Command::new("/bin/launchctl")
@@ -473,6 +495,49 @@ mod imp {
         Ok(())
     }
 
+    pub fn ensure_daemon_loaded_best_effort() {
+        if ping_daemon().is_some() {
+            return;
+        }
+        let plist = plist_path();
+        if !plist.exists() {
+            return;
+        }
+        let Ok(uid) = current_uid() else {
+            return;
+        };
+        let domain = format!("gui/{}", uid);
+        let service = format!("{}/{}", domain, LAUNCH_AGENT_LABEL);
+        if Command::new("/bin/launchctl")
+            .args(["kickstart", &service])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            for _ in 0..20 {
+                if ping_daemon().is_some() {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+        let _ = Command::new("/bin/launchctl")
+            .args(["bootstrap", &domain])
+            .arg(&plist)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        for _ in 0..20 {
+            if ping_daemon().is_some() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     pub fn render_plist_xml(bin_path: &str) -> String {
         let escaped_bin = xml_escape(bin_path);
         format!(
@@ -486,6 +551,11 @@ mod imp {
                  <string>{bin}</string>\n    \
                  <string>--runner-daemon</string>\n  \
                </array>\n  \
+               <key>EnvironmentVariables</key>\n  \
+               <dict>\n    \
+                 <key>GEMINI_UNBOX_INSIDE_RUNNER</key>\n    \
+                 <string>1</string>\n  \
+               </dict>\n  \
                <key>LimitLoadToSessionType</key>\n  \
                <string>Aqua</string>\n  \
                <key>RunAtLoad</key>\n  \

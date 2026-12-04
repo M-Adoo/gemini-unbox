@@ -18,6 +18,7 @@ pub enum ScopeRule {
 
 #[derive(Debug, Clone)]
 pub struct ScopeOption {
+    #[allow(dead_code)]
     pub label: String,
     pub rule: ScopeRule,
 }
@@ -521,6 +522,52 @@ impl PolicyConfig {
         }
         self.save_config(&cfg)?;
         Ok(true)
+    }
+
+    pub fn remove_specific_rule(&self, is_exact: bool, tokens: &[String]) -> Result<bool, String> {
+        let target = canonicalize_rule_tokens(tokens)?;
+        let mut cfg = self.load_saved_config()?;
+        let changed = if is_exact {
+            let before = cfg.allowed_exact.len();
+            cfg.allowed_exact
+                .retain(|existing| !rules_equal_normalized(existing, &target));
+            cfg.allowed_exact.len() != before
+        } else {
+            let before = cfg.allowed_prefixes.len();
+            cfg.allowed_prefixes
+                .retain(|existing| !rules_equal_normalized(existing, &target));
+            cfg.allowed_prefixes.len() != before
+        };
+        if changed {
+            self.save_config(&cfg)?;
+        }
+        Ok(changed)
+    }
+
+    /// Compute the primary `Always Allow` promotion candidate (and whether `cwd` also needs
+    /// to be added to `allowed_roots`) for a manually approved command.
+    /// Returns `Ok(None)` if the command is already `FastPass` or is a shell/script interpreter.
+    pub fn primary_promotion_option(
+        &self,
+        argv: &[String],
+        cwd: &Path,
+    ) -> Result<Option<(ScopeOption, bool)>, String> {
+        match self.evaluate_command(argv, cwd)? {
+            PolicyDecision::FastPass(_) => Ok(None),
+            PolicyDecision::NeedsApproval {
+                cwd_authorized,
+                cmd_already_covered,
+                external_path_arg,
+            } => {
+                let opts = build_scope_options(
+                    argv,
+                    cwd_authorized,
+                    cmd_already_covered,
+                    external_path_arg.is_some(),
+                );
+                Ok(opts.into_iter().next().map(|opt| (opt, !cwd_authorized)))
+            }
+        }
     }
 
     pub fn add_extra_root(&self, raw_dir: &str) -> Result<(bool, String), String> {
