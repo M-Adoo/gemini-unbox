@@ -6,6 +6,9 @@
 //! - **L3 Platform Services**: `ui` (`geometry`, `companion`, `macos`, `win32`), `runner`.
 //! - **L4 Entrypoints**: `mcp` (stdio JSON-RPC 2.0 server), `cli` (argument parsing & orchestration).
 
+#[cfg(not(any(target_os = "macos", windows)))]
+compile_error!("gemini-unbox only supports macOS (Apple Silicon) and Windows.");
+
 // L0: Foundation
 mod fs_store;
 mod paths;
