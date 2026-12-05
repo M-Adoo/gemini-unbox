@@ -1,8 +1,9 @@
 //! Layer 3: Cross-platform Companion Capsule state (`ui.json`), domain snapshot,
 //! segmented drawer / pagination controller, and pre-formatted `CompanionViewModel`.
 //!
-//! All localized UI strings, drawer counters, pagination slices, tooltips, and row formatting
-//! live here in one place so `ui/macos/companion.rs` and `ui/win32/companion.rs` only render controls.
+//! All localized UI strings (`UiLang::Zh` / `UiLang::En`), drawer counters, pagination slices,
+//! tooltips, and row formatting live here in one place so `ui/macos/companion.rs` and
+//! `ui/win32/companion.rs` only render controls.
 
 use super::geometry::PanelMode;
 use crate::env_bridge::{EnvBridge, env_bridge_path_for, mask_secret};
@@ -12,6 +13,7 @@ use crate::history::{
     HistoryStore, INFO_RECENT_TTL_SECS, dismiss_recent_entry, history_path_for,
     promote_rule_to_allowlist,
 };
+use crate::i18n::{UiLang, parse_lang_tag, system_ui_lang};
 use crate::paths::{config_dir, shorten_home_path, truncate_end};
 use crate::policy::{CommandRule, PolicyConfig, PolicyDecision, RuleKind, ScopeRule};
 use serde::{Deserialize, Serialize};
@@ -41,7 +43,7 @@ fn default_bottom_offset() -> i64 {
     DEFAULT_BOTTOM_OFFSET
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedUiState {
     #[serde(default = "default_right_inset")]
     pub right_inset: i64,
@@ -53,6 +55,9 @@ pub struct SavedUiState {
     pub window_y: Option<i64>,
     #[serde(default)]
     pub hidden: bool,
+    /// Optional UI language override (`"zh"` or `"en"`; `None` follows host OS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
 }
 
 impl Default for SavedUiState {
@@ -63,6 +68,7 @@ impl Default for SavedUiState {
             window_x: None,
             window_y: None,
             hidden: false,
+            lang: None,
         }
     }
 }
@@ -71,6 +77,11 @@ impl SavedUiState {
     pub fn normalized(mut self) -> Self {
         self.right_inset = self.right_inset.max(8);
         self.bottom_offset = self.bottom_offset.max(8);
+        self.lang = self
+            .lang
+            .as_deref()
+            .and_then(parse_lang_tag)
+            .map(|l| l.code().to_string());
         self
     }
 }
@@ -108,6 +119,7 @@ pub fn load_saved_ui_state() -> SavedUiState {
 #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
 pub fn save_anchor_offsets(right_inset: i64, bottom_offset: i64, fallback_xy: Option<(i64, i64)>) {
     let _ = update_json_locked(&ui_state_path(), true, |cur: &mut SavedUiState| {
+        *cur = cur.clone().normalized();
         cur.right_inset = right_inset.max(8);
         cur.bottom_offset = bottom_offset.max(8);
         if let Some((wx, wy)) = fallback_xy {
@@ -250,8 +262,8 @@ impl CompanionSnapshot {
 
             recent.push(RecentRow {
                 raw_argv: entry.argv.clone(),
-                display: truncate_end(&raw_disp, 28),
-                full_display: truncate_end(&raw_disp, 40),
+                display: truncate_end(&raw_disp, 32),
+                full_display: truncate_end(&raw_disp, 64),
                 short_cwd: shorten_home_path(&entry.cwd),
                 cwd: entry.cwd.clone(),
                 count: entry.count,
@@ -292,7 +304,7 @@ impl CompanionSnapshot {
 fn detect_aqua_ready() -> bool {
     #[cfg(target_os = "macos")]
     {
-        config_dir().join("runner.sock").exists() || crate::exec::is_macos_aqua_session()
+        config_dir().join("runner.sock").exists() || crate::exec::can_host_macos_gui()
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -300,7 +312,7 @@ fn detect_aqua_ready() -> bool {
     }
 }
 
-/// Action/status state of each card in the `⚡ 待提权` drawer.
+/// Action/status state of each card in the `⚡ 待提权` / `⚡ Pending` drawer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub enum RecentItemStatus {
@@ -315,6 +327,8 @@ pub enum RecentItemStatus {
 /// Pre-formatted view model consumed directly by OS renderers (`macos` & `win32`).
 #[cfg_attr(not(any(target_os = "macos", windows, test)), allow(dead_code))]
 pub struct CompanionViewModel {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub lang: UiLang,
     pub mode: PanelMode,
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub active_tab: DrawerTab,
@@ -324,22 +338,36 @@ pub struct CompanionViewModel {
     pub collapsed_pending_pill: Option<String>,
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub collapsed_update_pill: Option<String>,
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub collapsed_hover_tooltip: String,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub active_cmd_label: Option<String>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub aqua_ready: bool,
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub aqua_status_badge: &'static str,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub version_text: &'static str,
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub header_title: String,
+    pub win32_header_title: String,
+    #[cfg_attr(not(any(target_os = "macos", windows, test)), allow(dead_code))]
+    pub auto_update_label: &'static str,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub auto_update_enabled: bool,
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub auto_update_tooltip: &'static str,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub collapse_tooltip: &'static str,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub win32_collapse_btn: &'static str,
     pub update_banner: Option<UpdateBannerVm>,
-    // Drawer tab counts & full unpaginated item lists (used by macOS Dynamic Prism Island)
+    // Drawer tab titles, counts & full unpaginated item lists (macOS Dynamic Prism Island)
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub tab_recent_title: &'static str,
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub tab_rules_title: &'static str,
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub tab_workspace_title: &'static str,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub recent_total: usize,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -347,16 +375,52 @@ pub struct CompanionViewModel {
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub workspace_total: usize,
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub empty_recent_headline: &'static str,
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub empty_recent_subline: &'static str,
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub empty_rules_headline: &'static str,
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub empty_rules_subline: &'static str,
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub empty_workspace_headline: &'static str,
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub empty_workspace_subline: &'static str,
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub promote_exact_btn: &'static str,
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub promote_prefix_btn: &'static str,
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub promoted_done_btn: &'static str,
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub client_review_tag: &'static str,
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub dynamic_onetime_tag: &'static str,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub dismiss_recent_tooltip: &'static str,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub revoke_rule_tooltip: &'static str,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub remove_item_tooltip: &'static str,
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub footer_hint: &'static str,
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    pub add_folder_btn: &'static str,
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub drawer_recent: Vec<RecentDrawerItemVm>,
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub drawer_rules: Vec<RuleDrawerItemVm>,
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub drawer_workspace: Vec<WorkspaceDrawerItemVm>,
     // Win32 compact paged sections
     #[cfg_attr(not(windows), allow(dead_code))]
     pub recent_heading: &'static str,
     #[cfg_attr(not(windows), allow(dead_code))]
     pub recent_empty: &'static str,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub win32_promote_btn: &'static str,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub win32_onetime_label: &'static str,
     #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     pub recent_rows: Vec<RecentRowVm>,
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -373,6 +437,8 @@ pub struct CompanionViewModel {
     pub roots_has_pager: bool,
     #[cfg_attr(not(windows), allow(dead_code))]
     pub roots_empty: &'static str,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub win32_add_folder_btn: &'static str,
     #[cfg_attr(not(windows), allow(dead_code))]
     pub roots_rows: Vec<(usize, String, String)>,
 }
@@ -394,7 +460,7 @@ pub struct RecentRowVm {
     pub can_promote: bool,
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub struct RecentDrawerItemVm {
     pub index: usize,
     pub command: String,
@@ -403,7 +469,7 @@ pub struct RecentDrawerItemVm {
     pub status: RecentItemStatus,
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub struct RuleDrawerItemVm {
     pub index: usize,
     pub command: String,
@@ -412,13 +478,13 @@ pub struct RuleDrawerItemVm {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub enum WorkspaceItemKind {
     RootFolder,
     EnvVariable,
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub struct WorkspaceDrawerItemVm {
     pub kind: WorkspaceItemKind,
     pub title: String,
@@ -707,7 +773,13 @@ impl CompanionController {
 
     #[cfg_attr(not(any(target_os = "macos", windows, test)), allow(dead_code))]
     pub fn view_model(&self) -> CompanionViewModel {
+        self.view_model_for_lang(system_ui_lang())
+    }
+
+    #[cfg_attr(not(any(target_os = "macos", windows, test)), allow(dead_code))]
+    pub fn view_model_for_lang(&self, lang: UiLang) -> CompanionViewModel {
         let pending_n = self.snapshot.promotable_count();
+        let rules_n = self.snapshot.rules.len();
         let collapsed_badge = if pending_n > 0 {
             format!("◆ Unbox · ⚡{}", pending_n)
         } else {
@@ -720,38 +792,78 @@ impl CompanionController {
             .as_ref()
             .map(|v| format!("v{} ↑", v));
         let collapsed_hover_tooltip = if let Some(ref v) = self.snapshot.available_update {
-            format!("发现新版本 v{} — 点击展开一键更新", v)
+            match lang {
+                UiLang::Zh => format!("发现新版本 v{} · 点击展开一键更新", v),
+                UiLang::En => format!("Update v{} available · Click to expand & install", v),
+            }
         } else if pending_n > 0 {
-            format!(
-                "有 {} 条待提权命令可一键加入免确认 · 点击展开控制台",
-                pending_n
-            )
+            match lang {
+                UiLang::Zh => format!(
+                    "有 {} 条待提权命令可一键加入免确认 · 点击展开控制台",
+                    pending_n
+                ),
+                UiLang::En => {
+                    if pending_n == 1 {
+                        "1 command ready to allowlist · Click to expand".to_string()
+                    } else {
+                        format!(
+                            "{} commands ready to allowlist · Click to expand",
+                            pending_n
+                        )
+                    }
+                }
+            }
         } else {
-            format!(
-                "Unbox 运行中（已生效 {} 条白名单）· 点击展开控制台 · 拖拽可调整位置",
-                self.snapshot.rules.len()
-            )
+            match lang {
+                UiLang::Zh => format!(
+                    "Unbox 运行中（已生效 {} 条白名单）· 点击展开控制台 · 拖拽可调整位置",
+                    rules_n
+                ),
+                UiLang::En => {
+                    if rules_n == 1 {
+                        "Unbox active (1 allowlist rule) · Click to expand · Drag to move"
+                            .to_string()
+                    } else {
+                        format!(
+                            "Unbox active ({} allowlist rules) · Click to expand · Drag to move",
+                            rules_n
+                        )
+                    }
+                }
+            }
         };
 
         let auto_on = self.snapshot.auto_update_enabled;
         let auto_update_tooltip = if auto_on {
-            "自动更新已开启：每 12 小时检测到新版本后将自动校验 SHA-256 并完成更新"
+            lang.pick(
+                "自动更新已开启 · 每 12 小时检测到新版本后将自动校验 SHA-256 并完成更新",
+                "Auto-Update ON · Checks every 12h and installs SHA-256 verified updates automatically",
+            )
         } else {
-            "自动更新已关闭：默认仅每 12 小时检查并提醒（点击开启自动更新）"
+            lang.pick(
+                "自动更新已关闭 · 默认仅每 12 小时检查并提醒（点击开启）",
+                "Auto-Update OFF · Checks every 12h and notifies you of new releases (click to enable)",
+            )
         };
 
         let update_banner = self.snapshot.available_update.as_ref().map(|upg_ver| {
             let is_updating = self.updating_target.as_deref() == Some(upg_ver.as_str());
             UpdateBannerVm {
                 message: if is_updating {
-                    format!("正在核验 SHA-256 并热更新 v{}…", upg_ver)
+                    match lang {
+                        UiLang::Zh => format!("正在核验 SHA-256 并热更新 v{}…", upg_ver),
+                        UiLang::En => format!("Verifying SHA-256 & updating to v{}…", upg_ver),
+                    }
                 } else {
-                    format!("新版本 v{} 已就绪 · SHA-256 校验安装", upg_ver)
+                    match lang {
+                        UiLang::Zh => format!("新版本 v{} 已就绪 · SHA-256 校验安装", upg_ver),
+                        UiLang::En => format!("Update v{} ready · SHA-256 verified", upg_ver),
+                    }
                 },
                 button_title: if is_updating {
-                    "更新中…"
+                    lang.pick("更新中…", "Updating…")
                 } else {
-                    "立即更新"
+                    lang.pick("立即更新", "Update")
                 },
                 is_updating,
             }
@@ -766,46 +878,96 @@ impl CompanionController {
                 let (status, subtitle, tooltip) = match (&row.scope, &row.client_review_rule) {
                     (Some(scope), _) => {
                         let is_exact = matches!(scope, ScopeRule::Exact(_));
-                        let kind_hint = if is_exact {
-                            "精确参数匹配"
-                        } else {
-                            "前缀免确认"
+                        let (subtitle, tooltip) = match lang {
+                            UiLang::Zh => {
+                                let kind_hint = if is_exact {
+                                    "精确参数匹配"
+                                } else {
+                                    "前缀免确认"
+                                };
+                                (
+                                    format!(
+                                        "已手动允许 {} 次 ({}) · {}",
+                                        row.count,
+                                        kind_hint,
+                                        truncate_end(&row.short_cwd, 36)
+                                    ),
+                                    format!(
+                                        "工作目录：{}\n点击右侧按钮即可加入免确认白名单（点 × 可忽略）",
+                                        row.cwd
+                                    ),
+                                )
+                            }
+                            UiLang::En => {
+                                let (kind_hint, btn_name) = if is_exact {
+                                    ("exact match", "+ Exact")
+                                } else {
+                                    ("prefix rule", "+ Allow")
+                                };
+                                (
+                                    format!(
+                                        "Approved {}x ({}) · {}",
+                                        row.count,
+                                        kind_hint,
+                                        truncate_end(&row.short_cwd, 36)
+                                    ),
+                                    format!(
+                                        "Working directory: {}\nClick '{}' to add to allowlist, or × to dismiss",
+                                        row.cwd, btn_name
+                                    ),
+                                )
+                            }
                         };
-                        (
-                            RecentItemStatus::Promotable { is_exact },
-                            format!(
-                                "已手动允许 {} 次 ({}) · {}",
-                                row.count,
-                                kind_hint,
-                                truncate_end(&row.short_cwd, 18)
-                            ),
-                            format!(
-                                "工作目录：{}\n点击右侧按钮即可加入免确认白名单（点 × 可忽略）",
-                                row.cwd
-                            ),
-                        )
+                        (RecentItemStatus::Promotable { is_exact }, subtitle, tooltip)
                     }
-                    (None, Some(matched_rule)) => (
-                        RecentItemStatus::ClientReview,
-                        format!(
-                            "已匹配「{}」· 客户端复核 ({}x)",
-                            truncate_end(matched_rule, 14),
-                            row.count
-                        ),
-                        format!(
-                            "本地白名单「{}」已生效，因含敏感词触发客户端复核（后续直通或 20 分钟后自动消退，也可点 × 移除）",
-                            matched_rule
-                        ),
-                    ),
-                    (None, None) => (
-                        RecentItemStatus::DynamicOneTime,
-                        format!(
-                            "内联动态代码 ({}x) · {}",
-                            row.count,
-                            truncate_end(&row.short_cwd, 20)
-                        ),
-                        "裸解释器或 -c/-e 内联代码仅支持单次确认（20 分钟后自动消退，也可点 × 移除；保存为项目内 .sh/.py 文件即可入白名单）".to_string(),
-                    ),
+                    (None, Some(matched_rule)) => {
+                        let (subtitle, tooltip) = match lang {
+                            UiLang::Zh => (
+                                format!(
+                                    "已匹配「{}」· 客户端复核 ({}x)",
+                                    truncate_end(matched_rule, 14),
+                                    row.count
+                                ),
+                                format!(
+                                    "本地白名单「{}」已生效，因含敏感词触发客户端复核（后续直通或 20 分钟后自动消退，也可点 × 移除）",
+                                    matched_rule
+                                ),
+                            ),
+                            UiLang::En => (
+                                format!(
+                                    "Matched '{}' · Client check ({}x)",
+                                    truncate_end(matched_rule, 14),
+                                    row.count
+                                ),
+                                format!(
+                                    "Local allowlist rule '{}' is active; prompted by client policy check (auto-clears on next unprompted run or after 20m, or click × to dismiss)",
+                                    matched_rule
+                                ),
+                            ),
+                        };
+                        (RecentItemStatus::ClientReview, subtitle, tooltip)
+                    }
+                    (None, None) => {
+                        let (subtitle, tooltip) = match lang {
+                            UiLang::Zh => (
+                                format!(
+                                    "单次审批命令 ({}x) · {}",
+                                    row.count,
+                                    truncate_end(&row.short_cwd, 36)
+                                ),
+                                "裸解释器、-c/-e 内联代码及环境包装器仅支持单次确认（20 分钟后自动消退，也可点 × 移除；保存为项目脚本即可入白名单）".to_string(),
+                            ),
+                            UiLang::En => (
+                                format!(
+                                    "Per-run approval only ({}x) · {}",
+                                    row.count,
+                                    truncate_end(&row.short_cwd, 36)
+                                ),
+                                "Shells, inline -c/-e code, and wrappers require per-run approval (auto-clears after 20m, or click × to dismiss; save as a repo script to allowlist)".to_string(),
+                            ),
+                        };
+                        (RecentItemStatus::DynamicOneTime, subtitle, tooltip)
+                    }
                 };
 
                 RecentDrawerItemVm {
@@ -825,10 +987,16 @@ impl CompanionController {
             .enumerate()
             .map(|(idx, rule)| RuleDrawerItemVm {
                 index: idx,
-                command: truncate_end(&rule.display(), 42),
+                command: truncate_end(&rule.display(), 64),
                 subtitle: match rule.kind {
-                    RuleKind::Prefix => "前缀白名单 · 匹配参数免确认直通",
-                    RuleKind::Exact => "精确白名单 · 仅完整匹配时免确认",
+                    RuleKind::Prefix => lang.pick(
+                        "前缀白名单 · 匹配参数免确认直通",
+                        "Prefix rule · Runs without prompts for any args",
+                    ),
+                    RuleKind::Exact => lang.pick(
+                        "精确白名单 · 仅完整匹配时免确认",
+                        "Exact rule · Runs without prompts on exact match",
+                    ),
                 },
                 is_exact: rule.kind == RuleKind::Exact,
             })
@@ -839,22 +1007,39 @@ impl CompanionController {
         for (idx, root) in self.snapshot.roots.iter().enumerate() {
             drawer_workspace.push(WorkspaceDrawerItemVm {
                 kind: WorkspaceItemKind::RootFolder,
-                title: truncate_end(&root.short_display, 40),
-                subtitle: "已授权工作区目录 · 宿主工具链读写就绪".to_string(),
+                title: truncate_end(&root.short_display, 64),
+                subtitle: lang
+                    .pick(
+                        "已授权工作区目录 · 宿主工具链读写就绪",
+                        "Authorized workspace · Host toolchain ready",
+                    )
+                    .to_string(),
                 tooltip: root.full_path.clone(),
                 remove_action: UiAction::RemoveRoot(idx),
             });
         }
         for (idx, env_row) in self.snapshot.env_rows.iter().enumerate() {
             let subtitle = match &env_row.scope_prog {
-                Some(prog) => format!("作用域环境变量 · 仅对 '{}' 注入 (0600)", prog),
-                None => "全局宿主环境变量 · 0600 权限安全注入".to_string(),
+                Some(prog) => match lang {
+                    UiLang::Zh => format!("作用域环境变量 · 仅对 '{}' 注入 (0600)", prog),
+                    UiLang::En => format!("Scoped env var · Injected only for '{}' (0600)", prog),
+                },
+                None => lang
+                    .pick(
+                        "全局宿主环境变量 · 0600 权限安全注入",
+                        "Global host env var · Securely injected (0600)",
+                    )
+                    .to_string(),
+            };
+            let tooltip = match lang {
+                UiLang::Zh => format!("环境变量 {}（值已掩码保护）", env_row.key),
+                UiLang::En => format!("Environment variable {} (value masked)", env_row.key),
             };
             drawer_workspace.push(WorkspaceDrawerItemVm {
                 kind: WorkspaceItemKind::EnvVariable,
-                title: truncate_end(&format!("{} = {}", env_row.key, env_row.masked_value), 40),
+                title: truncate_end(&format!("{} = {}", env_row.key, env_row.masked_value), 64),
                 subtitle,
-                tooltip: format!("环境变量 {}（值已掩码保护）", env_row.key),
+                tooltip,
                 remove_action: UiAction::RemoveEnv(idx),
             });
         }
@@ -873,18 +1058,29 @@ impl CompanionController {
             })
             .collect();
 
-        let r_pages = total_pages(self.snapshot.rules.len(), RULES_PER_PAGE);
-        let r_start = (self.rules_page * RULES_PER_PAGE).min(self.snapshot.rules.len());
-        let r_end = (r_start + RULES_PER_PAGE).min(self.snapshot.rules.len());
+        let r_pages = total_pages(rules_n, RULES_PER_PAGE);
+        let r_start = (self.rules_page * RULES_PER_PAGE).min(rules_n);
+        let r_end = (r_start + RULES_PER_PAGE).min(rules_n);
         let rules_heading = if r_pages > 1 {
-            format!(
-                "已生效命令白名单 ({}) · {}/{}",
-                self.snapshot.rules.len(),
-                self.rules_page + 1,
-                r_pages
-            )
+            match lang {
+                UiLang::Zh => format!(
+                    "已生效命令白名单 ({}) · {}/{}",
+                    rules_n,
+                    self.rules_page + 1,
+                    r_pages
+                ),
+                UiLang::En => format!(
+                    "Active Allowlist Rules ({}) · {}/{}",
+                    rules_n,
+                    self.rules_page + 1,
+                    r_pages
+                ),
+            }
         } else {
-            format!("已生效命令白名单 ({})", self.snapshot.rules.len())
+            match lang {
+                UiLang::Zh => format!("已生效命令白名单 ({})", rules_n),
+                UiLang::En => format!("Active Allowlist Rules ({})", rules_n),
+            }
         };
         let rules_rows = self.snapshot.rules[r_start..r_end]
             .iter()
@@ -896,14 +1092,25 @@ impl CompanionController {
         let w_start = (self.roots_page * ROOTS_PER_PAGE).min(self.snapshot.roots.len());
         let w_end = (w_start + ROOTS_PER_PAGE).min(self.snapshot.roots.len());
         let roots_heading = if w_pages > 1 {
-            format!(
-                "授权工作区目录 ({}) · {}/{}",
-                self.snapshot.roots.len(),
-                self.roots_page + 1,
-                w_pages
-            )
+            match lang {
+                UiLang::Zh => format!(
+                    "授权工作区目录 ({}) · {}/{}",
+                    self.snapshot.roots.len(),
+                    self.roots_page + 1,
+                    w_pages
+                ),
+                UiLang::En => format!(
+                    "Authorized Folders ({}) · {}/{}",
+                    self.snapshot.roots.len(),
+                    self.roots_page + 1,
+                    w_pages
+                ),
+            }
         } else {
-            format!("授权工作区目录 ({})", self.snapshot.roots.len())
+            match lang {
+                UiLang::Zh => format!("授权工作区目录 ({})", self.snapshot.roots.len()),
+                UiLang::En => format!("Authorized Folders ({})", self.snapshot.roots.len()),
+            }
         };
         let roots_rows = self.snapshot.roots[w_start..w_end]
             .iter()
@@ -918,8 +1125,19 @@ impl CompanionController {
             .collect();
 
         let workspace_total = drawer_workspace.len();
+        let header_title = format!("◆ Unbox v{}", env!("CARGO_PKG_VERSION"));
+        let win32_header_title = match lang {
+            UiLang::Zh => format!("{} (拖动)", header_title),
+            UiLang::En => format!("{} (Drag)", header_title),
+        };
+        let aqua_status_badge = if self.snapshot.aqua_ready {
+            lang.pick("● Aqua 在线", "● Aqua Live")
+        } else {
+            lang.pick("● 独立会话", "● Isolated")
+        };
 
         CompanionViewModel {
+            lang,
             mode: self.mode,
             active_tab: self.active_tab,
             collapsed_badge,
@@ -928,27 +1146,78 @@ impl CompanionController {
             collapsed_hover_tooltip,
             active_cmd_label: self.snapshot.active_cmd.clone(),
             aqua_ready: self.snapshot.aqua_ready,
+            aqua_status_badge,
             version_text: concat!("v", env!("CARGO_PKG_VERSION")),
-            header_title: format!("◆ Unbox v{}", env!("CARGO_PKG_VERSION")),
+            win32_header_title,
+            auto_update_label: lang.pick("自动更新", "Auto-Update"),
             auto_update_enabled: auto_on,
             auto_update_tooltip,
+            collapse_tooltip: lang.pick("收起为灵动胶囊", "Collapse to capsule"),
+            win32_collapse_btn: lang.pick("收起 -", "Hide -"),
             update_banner,
+            tab_recent_title: lang.pick("⚡ 待提权", "⚡ Pending"),
+            tab_rules_title: lang.pick("🛡 白名单", "🛡 Allowlist"),
+            tab_workspace_title: lang.pick("📁 目录环境", "📁 Workspace"),
             recent_total: self.snapshot.recent.len(),
-            rules_total: self.snapshot.rules.len(),
+            rules_total: rules_n,
             workspace_total,
+            empty_recent_headline: lang.pick("暂无待提权的命令", "No Pending Commands"),
+            empty_recent_subline: lang.pick(
+                "首次通过官方确认卡片允许后会自动记录在此，支持一键免确认",
+                "Commands approved once appear here for 1-click allowlisting",
+            ),
+            empty_rules_headline: lang.pick("尚未配置免确认白名单", "No Allowlist Rules Yet"),
+            empty_rules_subline: lang.pick(
+                "在「待提权」抽屉点击 + 免确认，或通过 CLI allow 添加规则",
+                "Promote commands in Pending, or run 'gemini-unbox allow'",
+            ),
+            empty_workspace_headline: lang
+                .pick("尚未添加授权工作区目录", "No Authorized Folders Yet"),
+            empty_workspace_subline: lang.pick(
+                "点击右下角「+ 授权目录」选择项目目录，即刻解锁宿主机工具链",
+                "Click + Add Folder below to authorize a project directory",
+            ),
+            promote_exact_btn: lang.pick("+ 精确放行", "+ Exact"),
+            promote_prefix_btn: lang.pick("+ 免确认", "+ Allow"),
+            promoted_done_btn: lang.pick("✓ 已加入", "✓ Added"),
+            client_review_tag: lang.pick("客户端复核", "Client Check"),
+            dynamic_onetime_tag: lang.pick("仅单次确认", "One-time"),
+            dismiss_recent_tooltip: lang.pick("忽略并移除此记录", "Dismiss this entry"),
+            revoke_rule_tooltip: lang.pick("撤销此白名单规则", "Revoke this allowlist rule"),
+            remove_item_tooltip: lang.pick("移除此项", "Remove this item"),
+            footer_hint: lang.pick(
+                "拖拽顶部自由停靠 · 窗口遮挡自动避让",
+                "Drag header to dock · Auto-hides when occluded",
+            ),
+            add_folder_btn: lang.pick("+ 授权目录", "+ Add Folder"),
             drawer_recent,
             drawer_rules,
             drawer_workspace,
-            recent_heading: "最近手动执行 (点 + 加入免确认)",
-            recent_empty: "暂无待提权记录 (官方卡片允许后自动记录)",
+            recent_heading: lang.pick(
+                "最近手动执行 (点 + 加入免确认)",
+                "Recent Approved Runs (Click + to Allowlist)",
+            ),
+            recent_empty: lang.pick(
+                "暂无待提权记录 (官方卡片允许后自动记录)",
+                "No pending runs (recorded after native Allow)",
+            ),
+            win32_promote_btn: lang.pick("+ 允许", "+ Allow"),
+            win32_onetime_label: lang.pick("单次命令", "One-time"),
             recent_rows,
             rules_heading,
             rules_has_pager: r_pages > 1,
-            rules_empty: "暂无白名单规则 (再次允许同一命令时可一键加入)",
+            rules_empty: lang.pick(
+                "暂无白名单规则 (再次允许同一命令时可一键加入)",
+                "No allowlist rules yet (promote above or via CLI)",
+            ),
             rules_rows,
             roots_heading,
             roots_has_pager: w_pages > 1,
-            roots_empty: "暂无授权目录 (点右上 + 目录添加)",
+            roots_empty: lang.pick(
+                "暂无授权目录 (点右上 + 目录添加)",
+                "No authorized folders (click + Folder to add)",
+            ),
+            win32_add_folder_btn: lang.pick("+ 目录", "+ Folder"),
             roots_rows,
         }
     }
@@ -996,7 +1265,7 @@ mod tests {
     }
 
     #[test]
-    fn companion_controller_and_view_model_promote_revoke_and_toggle_cleanly() {
+    fn companion_controller_and_view_model_promote_revoke_and_localize_cleanly() {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
         fs::create_dir_all(&repo).unwrap();
@@ -1016,10 +1285,27 @@ mod tests {
         assert_eq!(ctrl.snapshot.recent.len(), 1);
         assert_eq!(ctrl.snapshot.recent[0].count, 2);
 
-        assert_eq!(
-            ctrl.view_model().collapsed_pending_pill.as_deref(),
-            Some("⚡ 1")
-        );
+        // Verify both Chinese and English view models render complete localized copy
+        let vm_zh = ctrl.view_model_for_lang(UiLang::Zh);
+        assert_eq!(vm_zh.lang, UiLang::Zh);
+        assert_eq!(vm_zh.collapsed_pending_pill.as_deref(), Some("⚡ 1"));
+        assert_eq!(vm_zh.auto_update_label, "自动更新");
+        assert_eq!(vm_zh.tab_recent_title, "⚡ 待提权");
+        assert_eq!(vm_zh.promote_prefix_btn, "+ 免确认");
+        assert!(vm_zh.drawer_recent[0].subtitle.contains("已手动允许 2 次"));
+
+        let vm_en = ctrl.view_model_for_lang(UiLang::En);
+        assert_eq!(vm_en.lang, UiLang::En);
+        assert_eq!(vm_en.collapsed_pending_pill.as_deref(), Some("⚡ 1"));
+        assert_eq!(vm_en.auto_update_label, "Auto-Update");
+        assert_eq!(vm_en.tab_recent_title, "⚡ Pending");
+        assert_eq!(vm_en.tab_rules_title, "🛡 Allowlist");
+        assert_eq!(vm_en.tab_workspace_title, "📁 Workspace");
+        assert_eq!(vm_en.promote_prefix_btn, "+ Allow");
+        assert!(vm_en.drawer_recent[0].subtitle.contains("Approved 2x"));
+        assert!(vm_en.drawer_recent[0].tooltip.contains("Click '+ Allow'"));
+        assert!(vm_en.collapsed_hover_tooltip.contains("1 command ready"));
+
         assert!(ctrl.handle_action(UiAction::Expand, None));
         let vm = ctrl.view_model();
         assert_eq!(vm.mode, PanelMode::Expanded);
@@ -1033,19 +1319,29 @@ mod tests {
         assert_eq!(ctrl.snapshot.rules.len(), 1);
         assert_eq!(ctrl.snapshot.roots.len(), 1);
         assert_eq!(ctrl.active_tab, DrawerTab::Rules);
+        assert!(
+            ctrl.view_model_for_lang(UiLang::En)
+                .collapsed_hover_tooltip
+                .contains("(1 allowlist rule)")
+        );
+        assert_eq!(
+            ctrl.view_model_for_lang(UiLang::En).drawer_rules[0].subtitle,
+            "Prefix rule · Runs without prompts for any args"
+        );
 
         // Client-reviewed command surfaces as ClientReview without lighting up collapsed_pending_pill,
         // and can be dismissed via `UiAction::DismissRecent(0)`!
         let _ =
             record_manual_execution(&policy, &s(&["cargo", "clippy", "--install-check"]), &repo);
         assert!(ctrl.poll_external_changes());
-        let vm_rev = ctrl.view_model();
-        assert!(vm_rev.collapsed_pending_pill.is_none());
-        assert_eq!(vm_rev.drawer_recent.len(), 1);
+        let vm_rev_en = ctrl.view_model_for_lang(UiLang::En);
+        assert!(vm_rev_en.collapsed_pending_pill.is_none());
+        assert_eq!(vm_rev_en.drawer_recent.len(), 1);
         assert_eq!(
-            vm_rev.drawer_recent[0].status,
+            vm_rev_en.drawer_recent[0].status,
             RecentItemStatus::ClientReview
         );
+        assert!(vm_rev_en.drawer_recent[0].subtitle.contains("Client check"));
         assert!(ctrl.handle_action(UiAction::DismissRecent(0), None));
         assert!(ctrl.view_model().drawer_recent.is_empty());
 
@@ -1058,6 +1354,11 @@ mod tests {
         bridge.save(&env_path).unwrap();
         assert!(ctrl.poll_external_changes());
         assert_eq!(ctrl.view_model().workspace_total, 2);
+        assert!(
+            ctrl.view_model_for_lang(UiLang::En).drawer_workspace[1]
+                .subtitle
+                .contains("Scoped env var")
+        );
         assert!(ctrl.handle_action(UiAction::SwitchTab(DrawerTab::Workspace), None));
         assert_eq!(ctrl.active_tab, DrawerTab::Workspace);
         assert!(ctrl.handle_action(UiAction::RemoveEnv(0), None));
@@ -1079,7 +1380,13 @@ mod tests {
             ctrl.view_model().collapsed_update_pill.as_deref(),
             Some("v99.0.0 ↑")
         );
-        assert!(ctrl.view_model().update_banner.is_some());
+        assert_eq!(
+            ctrl.view_model_for_lang(UiLang::En)
+                .update_banner
+                .unwrap()
+                .button_title,
+            "Update"
+        );
 
         assert!(ctrl.handle_action(UiAction::ToggleAutoUpdate, None));
         assert!(ctrl.snapshot.auto_update_enabled);

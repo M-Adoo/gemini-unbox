@@ -6,9 +6,9 @@
 //! - Semantic 3D gradient Prism Gem icon (`◆` Brand / `✓` Installed / `!` Error) with breathing pulse when updating.
 //! - 120Hz QuartzCore GPU `CASpringAnimation` slide-in + smooth glide-out (zero `setFrame:` resize stutter).
 //! - Bottom `2.5pt` glowing cyan-indigo stream progress bar (`CAGradientLayer`).
-//! - `NSTrackingArea` **Hover-to-Pause**: hovering freezes the countdown and displays `"已暂停"`,
+//! - `NSTrackingArea` **Hover-to-Pause**: hovering freezes the countdown and displays `"已暂停"` / `"Paused"`,
 //!   resuming seamlessly when the cursor leaves.
-//! - In-place seamless transition when clicking `[更新]` (`"正在核验 SHA-256 并后台热更新…"`).
+//! - In-place seamless transition when clicking `[更新]` / `[Update]`.
 
 use super::kit::{
     ALIGN_CENTER, ALIGN_LEFT, LINE_BREAK_TRUNCATE_TAIL, LINE_BREAK_WORD_WRAP, MainObj,
@@ -18,8 +18,9 @@ use super::kit::{
     set_accessory_activation_policy, set_layer_bg, set_layer_border, set_layer_corner_radius,
     shared_app, srgb, stop_app_loop, sys_font, view_layer,
 };
-use crate::exec::is_macos_aqua_session;
+use crate::exec::can_host_macos_gui;
 use crate::fs_store::{is_gemini_unbox_process, write_private_bytes_atomic};
+use crate::i18n::system_ui_lang;
 use crate::paths::config_dir;
 use crate::ui::{claim_active_toast_slot, is_active_toast_slot};
 use objc2::rc::{Retained, autoreleasepool};
@@ -30,7 +31,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
-const TOAST_W: f64 = 386.0;
+const TOAST_W: f64 = 400.0;
 const TOAST_H: f64 = 82.0;
 const STAGE_PAD_RIGHT: f64 = 28.0;
 const BAR_MAX_W: f64 = TOAST_W - 24.0;
@@ -79,9 +80,18 @@ fn toast_pid_path() -> PathBuf {
 }
 
 fn classify_toast_style(title: &str) -> (&'static str, PrismPalette) {
-    if title.contains("失败") || title.contains("错误") {
+    let lower = title.to_ascii_lowercase();
+    if title.contains("失败")
+        || title.contains("错误")
+        || lower.contains("failed")
+        || lower.contains("error")
+    {
         ("!", PrismPalette::Warning)
-    } else if title.contains("已更新") || title.contains("已自动更新") || title.contains("完成")
+    } else if title.contains("已更新")
+        || title.contains("已自动更新")
+        || title.contains("完成")
+        || lower.contains("updated")
+        || lower.contains("complete")
     {
         ("✓", PrismPalette::Success)
     } else {
@@ -192,17 +202,23 @@ unsafe extern "C-unwind" fn btn_mouse_up(this: *const AnyObject, _cmd: Sel, _ev:
                     g.hovered = false;
                     g.phase = 1;
                     g.tick = HOLD_TOTAL_TICKS.saturating_sub(56);
+                    let lang = system_ui_lang();
                     unsafe {
                         if let Some(ref pill) = g.pause_pill {
                             let _: () = msg_send![pill.as_ref(), setHidden: true];
                         }
                         if let Some(ref t_lbl) = g.title_lbl {
-                            let ns = NSString::from_str("正在核验 SHA-256 并后台热更新…");
+                            let ns = NSString::from_str(lang.pick(
+                                "正在核验 SHA-256 并后台热更新…",
+                                "Verifying SHA-256 & installing update…",
+                            ));
                             let _: () = msg_send![t_lbl.as_ref(), setStringValue: &*ns];
                         }
                         if let Some(ref b_lbl) = g.body_lbl {
-                            let ns =
-                                NSString::from_str("更新完成后伴随胶囊与守护进程将自动无感重载");
+                            let ns = NSString::from_str(lang.pick(
+                                "更新完成后伴随胶囊与守护进程将自动无感重载",
+                                "Background services and companion capsule will reload automatically",
+                            ));
                             let _: () = msg_send![b_lbl.as_ref(), setStringValue: &*ns];
                         }
                         if let Some(ref u_btn) = g.update_btn {
@@ -400,7 +416,7 @@ fn replace_prior_toast_pid() {
 }
 
 pub fn run_macos_toast(title: &str, body: &str, action_update: bool) -> Result<(), String> {
-    if !is_macos_aqua_session() {
+    if !can_host_macos_gui() {
         return Ok(());
     }
     let slot_token = claim_active_toast_slot();
@@ -421,6 +437,7 @@ pub fn run_macos_toast(title: &str, body: &str, action_update: bool) -> Result<(
                 .ok_or_else(|| "failed creating toast NSPanel".to_string())?;
 
         let dark = is_dark_mode(&app);
+        let lang = system_ui_lang();
         let classes = ensure_toast_classes();
         let mut buttons = Vec::new();
 
@@ -460,11 +477,16 @@ pub fn run_macos_toast(title: &str, body: &str, action_update: bool) -> Result<(
         add_subview(&hover_surf, &badge);
 
         // 2. Title + Hover-Paused Pill + Subtitle Body
-        let text_w = if action_update { 230.0 } else { 290.0 };
+        let title_w = TOAST_W - 158.0; // leaves clean room before the hover 'Paused' pill
+        let body_w = if action_update {
+            TOAST_W - 156.0
+        } else {
+            TOAST_W - 92.0
+        };
         let f_title = sys_font(13.0, 0.44);
         let f_body = sys_font(11.2, 0.10);
         let title_lbl = make_label(
-            rect(64.0, 48.0, text_w, 19.0),
+            rect(64.0, 48.0, title_w, 19.0),
             title,
             &f_title,
             &fg_primary,
@@ -473,7 +495,7 @@ pub fn run_macos_toast(title: &str, body: &str, action_update: bool) -> Result<(
             LINE_BREAK_TRUNCATE_TAIL,
         );
         let body_lbl = make_label(
-            rect(64.0, 13.0, text_w, 31.0),
+            rect(64.0, 13.0, body_w, 31.0),
             body,
             &f_body,
             &fg_muted,
@@ -485,7 +507,7 @@ pub fn run_macos_toast(title: &str, body: &str, action_update: bool) -> Result<(
         add_subview(&hover_surf, &body_lbl);
 
         // Hover-paused micro-pill (top-right next to close button, hidden by default)
-        let pause_pill = make_layer_view(class!(NSView), rect(TOAST_W - 84.0, 55.0, 50.0, 16.0));
+        let pause_pill = make_layer_view(class!(NSView), rect(TOAST_W - 88.0, 55.0, 54.0, 16.0));
         if let Some(pl) = view_layer(&pause_pill) {
             set_layer_corner_radius(&pl, 6.0);
             set_layer_bg(
@@ -498,8 +520,8 @@ pub fn run_macos_toast(title: &str, body: &str, action_update: bool) -> Result<(
             );
         }
         let pause_lbl = make_label(
-            rect(0.0, 1.0, 50.0, 14.0),
-            "已暂停",
+            rect(0.0, 1.0, 54.0, 14.0),
+            lang.pick("已暂停", "Paused"),
             &sys_font(9.6, 0.30),
             &fg_muted,
             ALIGN_CENTER,
@@ -517,7 +539,7 @@ pub fn run_macos_toast(title: &str, body: &str, action_update: bool) -> Result<(
         if action_update {
             let u_rest = (0.145, 0.388, 0.922, 1.0);
             let u_hover = (0.231, 0.510, 0.965, 1.0);
-            let up_btn = make_layer_view(classes.btn, rect(302.0, 26.0, 56.0, 27.0));
+            let up_btn = make_layer_view(classes.btn, rect(TOAST_W - 86.0, 26.0, 62.0, 27.0));
             attach_hover_tracking(&up_btn);
             if let Some(u_layer) = view_layer(&up_btn) {
                 set_layer_corner_radius(&u_layer, 13.5);
@@ -526,8 +548,8 @@ pub fn run_macos_toast(title: &str, body: &str, action_update: bool) -> Result<(
             }
             let f_up = sys_font(11.4, 0.40);
             let u_lbl = make_label(
-                rect(0.0, 5.5, 56.0, 16.0),
-                "更新",
+                rect(0.0, 5.5, 62.0, 16.0),
+                lang.pick("更新", "Update"),
                 &f_up,
                 &white_fg,
                 ALIGN_CENTER,

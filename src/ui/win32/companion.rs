@@ -1,13 +1,14 @@
 //! Layer 3: Native Windows Per-Monitor-DPI-Aware Companion Capsule (`windows-sys`).
 //!
 //! Uses `fs_store::ProcessFileLock` (unified with macOS), shared `ui::geometry` anchoring
-//! and occlusion math, and shared `CompanionViewModel` strings.
+//! and occlusion math, and shared localized `CompanionViewModel` strings (`zh` / `en`).
 
 use super::kit::{
     apply_round_region, create_dpi_font, enable_per_monitor_dpi_awareness, scale_px, system_dpi,
     unscale_px, wide, window_dpi,
 };
 use crate::fs_store::ProcessFileLock;
+use crate::i18n::{UiLang, system_ui_lang};
 use crate::policy::PolicyConfig;
 use crate::ui::companion::{
     CompanionController, UPDATE_CHECK_TICK_STRIDE, UiAction, companion_lock_path,
@@ -48,7 +49,7 @@ const SIZING: PanelSizing = PanelSizing {
     collapsed_w: 120.0,
     collapsed_update_extra_w: 16.0,
     collapsed_h: 32.0,
-    expanded_w: 368.0,
+    expanded_w: 396.0,
     expanded_h: 412.0,
     expanded_update_extra_h: 36.0,
 };
@@ -67,6 +68,7 @@ struct WinCompanionGlobal {
     ctrl: CompanionController,
     hinst: usize,
     dpi: u32,
+    last_lang: UiLang,
     ui_font: usize,
     mono_font: usize,
     right_inset_logical: i32,
@@ -309,8 +311,10 @@ unsafe fn rebuild_win32_ui(hwnd: HWND, g: &mut WinCompanionGlobal) {
 
         let cur_dpi = window_dpi(hwnd);
         refresh_fonts_for_dpi(g, cur_dpi);
+        let lang = system_ui_lang();
+        g.last_lang = lang;
 
-        let vm = g.ctrl.view_model();
+        let vm = g.ctrl.view_model_for_lang(lang);
         let has_update = vm.update_banner.is_some();
         let r = compute_win_rect(
             vm.mode,
@@ -362,16 +366,15 @@ unsafe fn rebuild_win32_ui(hwnd: HWND, g: &mut WinCompanionGlobal) {
             }
             PanelMode::Expanded => {
                 g.drag_click_expand = false;
-                let hdr_txt = format!("{} (拖动顶部)", vm.header_title);
                 add_ctrl(
                     hwnd,
                     g,
                     "STATIC",
-                    &hdr_txt,
+                    &vm.win32_header_title,
                     0,
                     14,
                     11,
-                    lw - 186,
+                    lw - 222,
                     20,
                     ui_f,
                     None,
@@ -380,11 +383,11 @@ unsafe fn rebuild_win32_ui(hwnd: HWND, g: &mut WinCompanionGlobal) {
                     hwnd,
                     g,
                     "STATIC",
-                    "自动更新",
-                    0,
-                    lw - 168,
+                    vm.auto_update_label,
+                    0x0002, // SS_RIGHT so 'Auto-Update' aligns cleanly next to switch
+                    lw - 204,
                     11,
-                    54,
+                    88,
                     18,
                     ui_f,
                     None,
@@ -393,7 +396,7 @@ unsafe fn rebuild_win32_ui(hwnd: HWND, g: &mut WinCompanionGlobal) {
                     hwnd,
                     g,
                     "BUTTON",
-                    "收起 -",
+                    vm.win32_collapse_btn,
                     0,
                     lw - 70,
                     8,
@@ -474,7 +477,7 @@ unsafe fn rebuild_win32_ui(hwnd: HWND, g: &mut WinCompanionGlobal) {
                             0,
                             16,
                             y + 2,
-                            lw - 98,
+                            lw - 102,
                             20,
                             mono_f,
                             None,
@@ -484,11 +487,11 @@ unsafe fn rebuild_win32_ui(hwnd: HWND, g: &mut WinCompanionGlobal) {
                                 hwnd,
                                 g,
                                 "BUTTON",
-                                "+ 允许",
+                                vm.win32_promote_btn,
                                 0,
-                                lw - 74,
+                                lw - 78,
                                 y,
-                                60,
+                                64,
                                 22,
                                 ui_f,
                                 Some(UiAction::PromoteRecent(row.index)),
@@ -498,11 +501,11 @@ unsafe fn rebuild_win32_ui(hwnd: HWND, g: &mut WinCompanionGlobal) {
                                 hwnd,
                                 g,
                                 "STATIC",
-                                "单次脚本",
+                                vm.win32_onetime_label,
                                 0,
-                                lw - 74,
+                                lw - 78,
                                 y + 2,
-                                60,
+                                64,
                                 20,
                                 ui_f,
                                 None,
@@ -606,7 +609,7 @@ unsafe fn rebuild_win32_ui(hwnd: HWND, g: &mut WinCompanionGlobal) {
                     0,
                     14,
                     282 + y_off,
-                    lw - 134,
+                    lw - 142,
                     18,
                     ui_f,
                     None,
@@ -615,11 +618,11 @@ unsafe fn rebuild_win32_ui(hwnd: HWND, g: &mut WinCompanionGlobal) {
                     hwnd,
                     g,
                     "BUTTON",
-                    "+ 目录",
+                    vm.win32_add_folder_btn,
                     0,
-                    lw - 70,
+                    lw - 78,
                     280 + y_off,
-                    56,
+                    64,
                     22,
                     ui_f,
                     Some(UiAction::AddRootDialog),
@@ -631,7 +634,7 @@ unsafe fn rebuild_win32_ui(hwnd: HWND, g: &mut WinCompanionGlobal) {
                         "BUTTON",
                         "<",
                         0,
-                        lw - 126,
+                        lw - 134,
                         280 + y_off,
                         24,
                         22,
@@ -644,7 +647,7 @@ unsafe fn rebuild_win32_ui(hwnd: HWND, g: &mut WinCompanionGlobal) {
                         "BUTTON",
                         ">",
                         0,
-                        lw - 98,
+                        lw - 106,
                         280 + y_off,
                         24,
                         22,
@@ -798,7 +801,7 @@ unsafe extern "system" fn companion_wnd_proc(
                         let (w, _) = mode_dims_px(g.ctrl.mode, g.ctrl.has_update(), dpi);
                         let lx = pt.x - wr.left;
                         let ly = pt.y - wr.top;
-                        if lx >= w - scale_px(170, dpi)
+                        if lx >= w - scale_px(204, dpi)
                             && lx <= w - scale_px(74, dpi)
                             && ly >= scale_px(6, dpi)
                             && ly <= scale_px(34, dpi)
@@ -939,7 +942,9 @@ unsafe extern "system" fn companion_wnd_proc(
 
                     let cur_dpi = window_dpi(hwnd);
                     let dpi_changed = cur_dpi != g.dpi;
-                    let need_rebuild = g.ctrl.poll_external_changes() || dpi_changed;
+                    let lang_changed = g.tick_counter % 2 == 0 && system_ui_lang() != g.last_lang;
+                    let need_rebuild =
+                        g.ctrl.poll_external_changes() || dpi_changed || lang_changed;
                     let (found_h, found_r, above) = scan_gemini_win(g.locked_gem_hwnd);
                     match found_r {
                         Some(gem_r) => {
@@ -1075,6 +1080,7 @@ pub fn run_win32_companion(policy: PolicyConfig) -> Result<(), String> {
             ctrl,
             hinst: hinst as usize,
             dpi: init_dpi,
+            last_lang: system_ui_lang(),
             ui_font: ui_font as usize,
             mono_font: mono_font as usize,
             right_inset_logical: saved.right_inset as i32,

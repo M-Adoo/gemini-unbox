@@ -35,10 +35,10 @@ pub fn ensure_companion_running() {
         }
         #[cfg(target_os = "macos")]
         {
-            if !crate::exec::is_macos_aqua_session() && imp::try_ensure_companion_via_daemon() {
+            if imp::try_ensure_companion_via_daemon() {
                 return;
             }
-            if crate::exec::is_macos_aqua_session() {
+            if crate::exec::can_host_macos_gui() {
                 crate::ui::spawn_companion_local();
             }
         }
@@ -57,7 +57,7 @@ pub fn trigger_background_update_check() {
     }
     #[cfg(target_os = "macos")]
     {
-        if !crate::exec::is_macos_aqua_session() && imp::try_trigger_update_tick_via_daemon() {
+        if !crate::exec::can_host_macos_gui() && imp::try_trigger_update_tick_via_daemon() {
             return;
         }
     }
@@ -113,7 +113,7 @@ mod imp {
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::thread;
     use std::time::Duration;
 
@@ -121,6 +121,7 @@ mod imp {
     const MAX_DAEMON_RPC_BYTES: usize = 256 * 1024;
     const MAX_ACTIVE_DAEMON_JOBS: usize = 16;
     static ACTIVE_EXEC_JOBS: AtomicUsize = AtomicUsize::new(0);
+    static RELOADING: AtomicBool = AtomicBool::new(false);
 
     struct ActiveJobGuard;
     impl ActiveJobGuard {
@@ -258,7 +259,9 @@ mod imp {
         }
 
         if req.get("ensure_companion").and_then(Value::as_bool) == Some(true) {
-            crate::ui::spawn_companion_local();
+            if !RELOADING.load(Ordering::SeqCst) {
+                crate::ui::spawn_companion_local();
+            }
             let _ = send_json_line(&mut stream, &json!({ "ok": true }));
             return Some(());
         }
@@ -270,6 +273,7 @@ mod imp {
         }
 
         if req.get("reload").and_then(Value::as_bool) == Some(true) {
+            RELOADING.store(true, Ordering::SeqCst);
             let _ = send_json_line(&mut stream, &json!({ "ok": true }));
             thread::spawn(|| {
                 for _ in 0..300 {

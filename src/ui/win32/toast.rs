@@ -7,6 +7,7 @@ use super::kit::{
     apply_round_region, create_dpi_font, enable_per_monitor_dpi_awareness, scale_px, system_dpi,
     wide,
 };
+use crate::i18n::system_ui_lang;
 use crate::ui::{claim_active_toast_slot, is_active_toast_slot};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
@@ -131,7 +132,7 @@ pub fn run_win32_toast(title: &str, body: &str, action_update: bool) -> Result<(
         let bold_f = create_dpi_font(14, 600, "Segoe UI", dpi);
         let reg_f = create_dpi_font(13, 400, "Segoe UI", dpi);
 
-        let text_w = scale_px(if action_update { 250 } else { 306 }, dpi);
+        let text_w = scale_px(if action_update { 246 } else { 306 }, dpi);
         let static_cls = wide("STATIC");
         let btn_cls = wide("BUTTON");
         let heading_w = wide(&format!("◆ {}", title));
@@ -173,15 +174,15 @@ pub fn run_win32_toast(title: &str, body: &str, action_update: bool) -> Result<(
         }
 
         if action_update {
-            let up_lbl = wide("更新");
+            let up_lbl = wide(system_ui_lang().pick("更新", "Update"));
             let u_btn = CreateWindowExW(
                 0,
                 btn_cls.as_ptr(),
                 up_lbl.as_ptr(),
                 WS_CHILD | WS_VISIBLE,
-                w_px - scale_px(84, dpi),
+                w_px - scale_px(88, dpi),
                 scale_px(25, dpi),
-                scale_px(54, dpi),
+                scale_px(60, dpi),
                 scale_px(26, dpi),
                 hwnd,
                 BTN_UPDATE_ID as HMENU,

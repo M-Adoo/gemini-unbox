@@ -136,8 +136,8 @@ Inspect my `gemini-unbox` configuration with `host_allowlist`, then run `git --v
 - **1-Popup-Max Progressive Approval**:
   - **First run**: Triggers Gemini Desktop App's native `Allow / Cancel` card directly — **1 click, zero extra prompts**.
   - **Repeat runs**: Offers a one-click **`Always Allow`** option alongside `Allow Once` and `Cancel` so trusted commands (like `cargo check *` or `git status *`) run with **zero popups** afterward.
-- **Quiet Companion Capsule (`◆ Unbox`)**:
-  - Docked unobtrusively at the bottom-right above Gemini's input bar (with drag-to-move position memory and automatic occlusion hiding).
+- **Quiet Companion Capsule (`◆ Unbox`, Auto-Localized `EN` / `中文`)**:
+  - Docked unobtrusively at the bottom-right above Gemini's input bar (with drag-to-move position memory and automatic occlusion hiding), automatically matching your macOS / Windows system language in English or Chinese (switch live anytime via `gemini-unbox ui lang [auto|en|zh]` or `GEMINI_UNBOX_LANG=en|zh`).
   - Lets you toggle **`Auto-Update`**, promote recent commands, revoke trusted folders or rules, and add project directories via native file picker.
 - **Safety Guardrails Built In**:
   - **Strict shell & interpreter guardrails**: Bare shells (`sh`, `bash`, `zsh`, `cmd`, `pwsh`, `wsl`), inline code flags (`python -c`, `node -e`, `python -m`), and privilege/env wrappers (`sudo`, `env`) never allow permanent `Always Allow`, while workspace script files are pinned to their canonical repo path and task runners (`uv run`, `npx`) allow exact-command rules only.
@@ -191,6 +191,7 @@ gemini-unbox root remove ~/Work/my-app     # Revoke a project directory from all
 gemini-unbox allow cargo check             # Add a prefix rule (or `allow --exact <prog> ...` for exact match)
 gemini-unbox revoke cargo check            # Remove a prefix or exact command rule from allowlist.json
 gemini-unbox ui [status|show|hide|reset]   # Inspect, show, hide, or reset the bottom-right companion capsule
+gemini-unbox ui lang [auto|en|zh]          # Switch UI language live (defaults to 'auto' following host OS)
 gemini-unbox env set HTTPS_PROXY <url>     # Inject global host env/proxy missing in GUI apps (stored 0600 in env.json)
 gemini-unbox env set K V --for <prog>      # Scope an environment variable strictly to a single executable
 gemini-unbox env list                      # List configured variables (values are always masked)
@@ -202,7 +203,7 @@ gemini-unbox copy-desc                     # Copy recommended Gemini App Descrip
 <details>
 <summary><strong>Architecture (Unidirectional 4-Layer DAG)</strong></summary>
 
-- **L0 Foundation (`src/paths.rs`, `src/fs_store.rs`)**: Unified config/state directory resolution (`GEMINI_UNBOX_CONFIG_DIR`), path normalization, `fd-lock` + `tempfile` atomic JSON persistence (`0600` on Unix), `ProcessFileLock`, SHA-256 verification, and detached background process spawning.
+- **L0 Foundation (`src/i18n.rs`, `src/paths.rs`, `src/fs_store.rs`)**: OS UI language detection (`NSLocale` / `GetUserDefaultUILanguage` + `GEMINI_UNBOX_LANG`), unified config/state directory resolution (`GEMINI_UNBOX_CONFIG_DIR`), path normalization, `fd-lock` + `tempfile` atomic JSON persistence (`0600` on Unix), `ProcessFileLock`, SHA-256 verification, and detached background process spawning.
 - **L1 Pure Domain (`src/prompts.rs`, `src/policy/`, `src/history.rs`, `src/env_bridge.rs`)**: Unified `CommandRule` & `ScopeRule` models, workspace/symlink escape checks, progressive `Allow` counters (`history.json`), and `env.json` variable overrides.
 - **L2 Execution & Update Engine (`src/installer.rs`, `src/exec.rs`, `src/update.rs`)**: Atomic binary hot-swap, direct `argv` process execution with process-group timeout termination, and `UpdateTickOutcome` / `ManualUpdateOutcome` release management.
 - **L3 Platform Services (`src/ui/`, `src/runner.rs`)**: Shared cross-platform window geometry & `CompanionViewModel`, native `objc2` AppKit & `windows-sys` High-DPI capsules/toasts, and the macOS `Aqua` `LaunchAgent` (`io.gemini-unbox.runner`, `0600` `runner.sock`) bridging live `login.keychain-db` and GUI session rendering.
