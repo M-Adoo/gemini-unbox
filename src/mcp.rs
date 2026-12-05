@@ -17,8 +17,8 @@ use crate::i18n::{UiLang, system_ui_lang};
 use crate::installer::cleanup_default_install_dir;
 use crate::paths::shorten_home_path;
 use crate::policy::{
-    CommandRule, PolicyConfig, PolicyDecision, resolve_and_check_safe_dir, suggest_workspace_root,
-    validate_argv_basic,
+    CommandRule, PolicyConfig, PolicyDecision, active_builtin_command_names,
+    resolve_and_check_safe_dir, suggest_workspace_root, validate_argv_basic,
 };
 use crate::prompts::{
     HOST_ALLOW_DESC, HOST_ALLOWLIST_DESC, HOST_EXEC_DESC, HOST_RUN_DESC, SERVER_INSTRUCTIONS,
@@ -845,17 +845,24 @@ fn run_host_confirmed_exec(
 
 fn run_host_allowlist(policy: &PolicyConfig) -> (Value, bool) {
     match policy.load_saved_config() {
-        Ok(cfg) => (
-            json!({
-                "version": SERVER_VERSION,
-                "update": build_mcp_update_summary(policy),
-                "allowlist_path": policy.allowlist_path.display().to_string(),
-                "allowed_roots": policy.display_roots(),
-                "allowed_prefixes": cfg.allowed_prefixes,
-                "allowed_exact": cfg.allowed_exact,
-            }),
-            false,
-        ),
+        Ok(cfg) => {
+            let builtin_commands =
+                active_builtin_command_names(cfg.builtin_readonly, &cfg.disabled_builtins);
+            (
+                json!({
+                    "version": SERVER_VERSION,
+                    "update": build_mcp_update_summary(policy),
+                    "allowlist_path": policy.allowlist_path.display().to_string(),
+                    "allowed_roots": policy.display_roots(),
+                    "builtin_readonly": cfg.builtin_readonly,
+                    "disabled_builtins": cfg.disabled_builtins,
+                    "builtin_commands": builtin_commands,
+                    "allowed_prefixes": cfg.allowed_prefixes,
+                    "allowed_exact": cfg.allowed_exact,
+                }),
+                false,
+            )
+        }
         Err(e) => (error_payload("ALLOWLIST_ERROR", &e), true),
     }
 }
@@ -1094,7 +1101,33 @@ mod tests {
             p_list.get("version").and_then(Value::as_str),
             Some(SERVER_VERSION)
         );
+        assert_eq!(p_list["builtin_readonly"], json!(true));
+        assert!(
+            p_list["builtin_commands"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("ls"))
+        );
         assert_eq!(p_list["update"]["auto_update_enabled"], json!(false));
+
+        // Built-in safe read-only command fast-passes in authorized `repo`, while `.env` prompts
+        fs::write(repo.join(".env"), "TOKEN=secret\n").unwrap();
+        let (p_ls, err_ls) = call_tool_json(
+            &policy_proc1,
+            "host_run",
+            &json!({ "argv": ["ls", "-la"], "cwd": repo.display().to_string() }).to_string(),
+        );
+        assert!(!err_ls);
+        assert_eq!(p_ls["approval"], json!("fast_pass"));
+        assert_eq!(p_ls["rule_type"], json!("builtin_readonly"));
+
+        let (p_env, err_env) = call_tool_json(
+            &policy_proc1,
+            "host_run",
+            &json!({ "argv": ["cat", ".env"], "cwd": repo.display().to_string() }).to_string(),
+        );
+        assert!(!err_env);
+        assert_eq!(p_env["status"], json!("CONFIRMATION_REQUIRED"));
     }
 
     #[test]

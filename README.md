@@ -140,6 +140,7 @@ Inspect my `gemini-unbox` configuration with `host_allowlist`, then run `git --v
   - Docked unobtrusively at the bottom-right above Gemini's input bar (with drag-to-move position memory and automatic occlusion hiding), automatically matching your macOS / Windows system language in English or Chinese (switch live anytime via `gemini-unbox ui lang [auto|en|zh]` or `GEMINI_UNBOX_LANG=en|zh`).
   - Automatically stretches out with a focus-safe **`+ Trust` / `+ 信任`** prompt (aligned to the `.git` project root, with a 24h `×` mute option) whenever you enter a new untrusted working directory, and lets you toggle **`Auto-Update`**, promote recent commands, revoke rules, or add folders anytime.
 - **Safety Guardrails Built In**:
+  - **Built-in Safe Read-Only Layer (with Flag & Secret Guards)**: Common read-only inspection commands (`ls`, `eza`, `tree`, `pwd`, `cat`, `head`, `tail`, `wc`, `rg`, `fd`, `git status/diff/log/show`, etc.) run without popups *only* inside your authorized workspace folders, while automatically blocking write/exec flags (`tree -o`, `rg --pre`, `fd -x`, `git diff --output`) and local secret files (`.env`, `.dev.vars`, `*.pem`, `*.key`). Toggle anytime via `◆ Unbox -> Allowlist` or `gemini-unbox builtin [on|off|reset]`.
   - **Strict shell & interpreter guardrails**: Bare shells (`sh`, `bash`, `zsh`, `cmd`, `pwsh`, `wsl`), inline code flags (`python -c`, `node -e`, `python -m`), and privilege/env wrappers (`sudo`, `env`) never allow permanent `Always Allow`, while workspace script files are pinned to their canonical repo path and task runners (`uv run`, `npx`) allow exact-command rules only.
   - **Protected system & credential paths**: Broad roots (`/`, `$HOME`, `/Users`) and sensitive directories (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.config`, `~/Library`, `%APPDATA%`, `%SystemRoot%`) can never be used as working directories.
   - **Path & symlink escape checks**: Arguments or symlinks resolving outside your authorized project folders always require explicit confirmation, even for allowlisted commands.
@@ -188,8 +189,9 @@ gemini-unbox doctor                        # Diagnose authorized roots, Aqua ses
 gemini-unbox list                          # Show authorized workspace folders, prefix rules & exact rules
 gemini-unbox root add ~/Work/my-app        # Pre-authorize a project directory from terminal
 gemini-unbox root remove ~/Work/my-app     # Revoke a project directory from allowlist.json
+gemini-unbox builtin [status|on|off|reset] # Inspect or toggle the built-in safe read-only command layer
 gemini-unbox allow cargo check             # Add a prefix rule (or `allow --exact <prog> ...` for exact match)
-gemini-unbox revoke cargo check            # Remove a prefix or exact command rule from allowlist.json
+gemini-unbox revoke cargo check            # Remove a saved rule or mute an individual built-in read-only rule
 gemini-unbox ui [status|show|hide|reset]   # Inspect, show, hide, or reset the bottom-right companion capsule
 gemini-unbox ui lang [auto|en|zh]          # Switch UI language live (defaults to 'auto' following host OS)
 gemini-unbox env set HTTPS_PROXY <url>     # Inject global host env/proxy missing in GUI apps (stored 0600 in env.json)

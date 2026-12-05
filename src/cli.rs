@@ -12,7 +12,7 @@ use crate::installer::{
 };
 use crate::mcp;
 use crate::paths::{canonicalize_clean, default_install_dir, expand_tilde, installed_binary_name};
-use crate::policy::{PolicyConfig, RuleKind};
+use crate::policy::{BUILTIN_READONLY_SPECS, PolicyConfig, RuleKind, active_builtin_command_names};
 use crate::prompts::RECOMMENDED_DESCRIPTION;
 use crate::runner;
 use crate::ui;
@@ -29,6 +29,14 @@ enum RootAction {
     List,
     Add(String),
     Remove(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuiltinAction {
+    Status,
+    On,
+    Off,
+    Reset,
 }
 
 enum UiCmd {
@@ -72,6 +80,7 @@ enum Subcommand {
     CopyDesc,
     Doctor,
     List,
+    Builtin(BuiltinAction),
     Allow {
         tokens: Vec<String>,
         exact: bool,
@@ -172,6 +181,12 @@ pub fn run() {
                 std::process::exit(1);
             }
         }
+        Subcommand::Builtin(action) => {
+            if let Err(e) = cmd_builtin(&policy, action) {
+                eprintln!("Error: {}", e);
+                std::process::exit(1);
+            }
+        }
         Subcommand::Allow { tokens, exact } => {
             let kind = if exact {
                 RuleKind::Exact
@@ -196,22 +211,12 @@ pub fn run() {
                 }
             }
         }
-        Subcommand::Revoke(tokens) => match policy.remove_allowlist_any(&tokens) {
-            Ok(true) => println!(
-                "Removed {:?} from {}",
-                tokens,
-                policy.allowlist_path.display()
-            ),
-            Ok(false) => println!(
-                "Rule {:?} was not found in {}",
-                tokens,
-                policy.allowlist_path.display()
-            ),
-            Err(e) => {
+        Subcommand::Revoke(tokens) => {
+            if let Err(e) = cmd_revoke(&policy, &tokens) {
                 eprintln!("Error: {}", e);
                 std::process::exit(1);
             }
-        },
+        }
         Subcommand::Root(action) => {
             if let Err(e) = cmd_root(&policy, action) {
                 eprintln!("Error: {}", e);
@@ -229,6 +234,109 @@ pub fn run() {
                 eprintln!("Error: {}", e);
                 std::process::exit(1);
             }
+        }
+    }
+}
+
+fn cmd_revoke(policy: &PolicyConfig, tokens: &[String]) -> Result<(), String> {
+    let removed_custom = policy.remove_allowlist_any(tokens)?;
+    let (builtin_on, _) = policy.builtin_readonly_status();
+    let muted_builtin = if builtin_on {
+        policy.disable_builtin_rule(tokens)?
+    } else {
+        None
+    };
+
+    if removed_custom {
+        println!(
+            "Removed {:?} from {}",
+            tokens,
+            policy.allowlist_path.display()
+        );
+    }
+    if let Some((newly_muted, canon)) = muted_builtin {
+        if newly_muted {
+            println!(
+                "Disabled built-in read-only rule {:?} in {} (restore anytime with 'gemini-unbox builtin reset')",
+                canon,
+                policy.allowlist_path.display()
+            );
+        } else if !removed_custom {
+            println!(
+                "Built-in read-only rule {:?} is already disabled in {}",
+                canon,
+                policy.allowlist_path.display()
+            );
+        }
+    } else if !removed_custom {
+        println!(
+            "Rule {:?} was not found in {}",
+            tokens,
+            policy.allowlist_path.display()
+        );
+    }
+    Ok(())
+}
+
+fn cmd_builtin(policy: &PolicyConfig, action: BuiltinAction) -> Result<(), String> {
+    match action {
+        BuiltinAction::Status => {
+            let (enabled, disabled) = policy.builtin_readonly_status();
+            let active = active_builtin_command_names(enabled, &disabled);
+            println!(
+                "Built-in Safe Read-Only Layer : {}",
+                if enabled {
+                    format!(
+                        "ENABLED ({} of {} commands active inside authorized workspace roots)",
+                        active.len(),
+                        BUILTIN_READONLY_SPECS.len()
+                    )
+                } else {
+                    "DISABLED (all read-only commands require manual approval or explicit allowlist rules)".to_string()
+                }
+            );
+            println!(
+                "Config file                   : {}",
+                policy.allowlist_path.display()
+            );
+            if !disabled.is_empty() {
+                let muted: Vec<String> = disabled.iter().map(|d| d.join(" ")).collect();
+                println!("Muted built-in rules          : {}", muted.join(", "));
+            }
+            if enabled {
+                println!(
+                    "\nActive built-in commands (enforcing workspace boundary, FlagGuard & secret-file guard):\n  {}",
+                    active.join(", ")
+                );
+            }
+            println!(
+                "\nManage anytime: gemini-unbox builtin [status | on | off | reset] (or via ◆ Unbox -> Allowlist)"
+            );
+            Ok(())
+        }
+        BuiltinAction::On => {
+            let _ = policy.set_builtin_readonly(true)?;
+            println!(
+                "Built-in Safe Read-Only Layer: ENABLED in {}",
+                policy.allowlist_path.display()
+            );
+            Ok(())
+        }
+        BuiltinAction::Off => {
+            let _ = policy.set_builtin_readonly(false)?;
+            println!(
+                "Built-in Safe Read-Only Layer: DISABLED in {}",
+                policy.allowlist_path.display()
+            );
+            Ok(())
+        }
+        BuiltinAction::Reset => {
+            let _ = policy.reset_builtin_readonly()?;
+            println!(
+                "Built-in Safe Read-Only Layer: RESET to defaults (enabled, 0 muted commands) in {}",
+                policy.allowlist_path.display()
+            );
+            Ok(())
         }
     }
 }
@@ -536,6 +644,29 @@ fn parse_subcommand(
             parse_global_tail_flags(tail, &mut roots, &mut allowlist_path)?;
             Ok((roots, allowlist_path, Subcommand::List))
         }
+        "builtin" | "readonly" => {
+            let act_raw = tail.first().map(|s| s.trim().to_ascii_lowercase());
+            let action = match act_raw.as_deref() {
+                None | Some("status") | Some("list") | Some("ls") => BuiltinAction::Status,
+                Some("on") | Some("enable") | Some("enabled") | Some("true") | Some("1") => {
+                    BuiltinAction::On
+                }
+                Some("off") | Some("disable") | Some("disabled") | Some("false") | Some("0") => {
+                    BuiltinAction::Off
+                }
+                Some("reset") => BuiltinAction::Reset,
+                Some(other) => {
+                    return Err(format!(
+                        "unknown 'builtin' action '{}' (expected: status, on, off, or reset)",
+                        other
+                    ));
+                }
+            };
+            if tail.len() > 1 {
+                parse_global_tail_flags(&tail[1..], &mut roots, &mut allowlist_path)?;
+            }
+            Ok((roots, allowlist_path, Subcommand::Builtin(action)))
+        }
         "ui" => {
             let action = match tail.first().map(String::as_str).unwrap_or("status") {
                 "status" => UiCmd::Status,
@@ -787,13 +918,19 @@ fn cmd_install(policy: &PolicyConfig, cli_roots: &[PathBuf]) -> Result<(), Strin
     #[cfg(target_os = "macos")]
     if !is_custom_dir {
         match runner::install_launch_agent(&final_dest) {
-            Ok(session) => println!(
-                "Registered macOS Aqua LaunchAgent ({}) -> session: {} (live Keychain & companion capsule ready!)",
-                runner::LAUNCH_AGENT_LABEL,
-                session
-            ),
+            Ok(session) => {
+                runner::ensure_companion_running();
+                println!(
+                    "Registered macOS Aqua LaunchAgent ({}) -> session: {} (live Keychain & companion capsule ready!)",
+                    runner::LAUNCH_AGENT_LABEL,
+                    session
+                );
+            }
             Err(e) => eprintln!("Warning: could not register macOS LaunchAgent ({})", e),
         }
+    } else {
+        ui::stop_companion_process();
+        ui::spawn_companion_from_path(&final_dest);
     }
     #[cfg(windows)]
     if !is_custom_dir {
@@ -1093,6 +1230,9 @@ fn print_interactive_welcome(policy: &PolicyConfig, cli_roots: &[PathBuf]) {
         "  gemini-unbox update [--check]   Verify SHA-256 & self-update (or --auto on|off|status)"
     );
     println!("  gemini-unbox root add ~/Work    Authorize a workspace folder dynamically");
+    println!(
+        "  gemini-unbox builtin [on|off]   Inspect or toggle built-in safe read-only commands"
+    );
     println!("  gemini-unbox env set K V        Configure proxy or custom CLI env (--for <prog>)");
     println!("  gemini-unbox doctor             Verify roots, Aqua runner & host toolchains");
     println!("  gemini-unbox list               Show authorized roots and command rules");
@@ -1199,12 +1339,21 @@ fn cmd_doctor(policy: &PolicyConfig) {
     }
     println!("Allowlist file: {}", policy.allowlist_path.display());
     match policy.load_saved_config() {
-        Ok(cfg) => println!(
-            "Allowlist JSON: OK ({} roots, {} prefix rules, {} exact rules)",
-            cfg.allowed_roots.len(),
-            cfg.allowed_prefixes.len(),
-            cfg.allowed_exact.len()
-        ),
+        Ok(cfg) => {
+            let active_builtins =
+                active_builtin_command_names(cfg.builtin_readonly, &cfg.disabled_builtins);
+            println!(
+                "Allowlist JSON: OK ({} roots, {} prefix rules, {} exact rules, built-in read-only: {})",
+                cfg.allowed_roots.len(),
+                cfg.allowed_prefixes.len(),
+                cfg.allowed_exact.len(),
+                if cfg.builtin_readonly {
+                    format!("ON [{} active]", active_builtins.len())
+                } else {
+                    "OFF".to_string()
+                }
+            );
+        }
         Err(e) => println!("Allowlist JSON: ERROR ({})", e),
     }
 
@@ -1294,6 +1443,21 @@ fn cmd_list(policy: &PolicyConfig) -> Result<(), String> {
         println!("Allowed roots  : {}", roots.join(", "));
     }
 
+    let active_builtins =
+        active_builtin_command_names(cfg.builtin_readonly, &cfg.disabled_builtins);
+    if cfg.builtin_readonly {
+        println!(
+            "Built-in safe  : ON ({} read-only commands active inside allowed roots)",
+            active_builtins.len()
+        );
+        if !cfg.disabled_builtins.is_empty() {
+            let muted: Vec<String> = cfg.disabled_builtins.iter().map(|d| d.join(" ")).collect();
+            println!("Muted built-ins: {}", muted.join(", "));
+        }
+    } else {
+        println!("Built-in safe  : OFF (re-enable with 'gemini-unbox builtin on')");
+    }
+
     println!(
         "\nUser-approved prefix rules ({}):",
         cfg.allowed_prefixes.len()
@@ -1326,8 +1490,9 @@ fn print_help() {
            gemini-unbox update [--check] [--auto on|off|status]         (Verify SHA-256 & self-update, or configure 12h auto-update)\n  \
            gemini-unbox uninstall                                       (Remove binary and macOS LaunchAgent)\n  \
            gemini-unbox root [list | add <DIR> | remove <DIR>]          (Manage workspace folders dynamically)\n  \
+           gemini-unbox builtin [status | on | off | reset]             (Inspect or toggle built-in safe read-only layer)\n  \
            gemini-unbox allow [--exact] <program> [args...]             (Add a prefix or exact command rule)\n  \
-           gemini-unbox revoke <program> [args...]                      (Remove a saved command rule)\n  \
+           gemini-unbox revoke <program> [args...]                      (Remove a saved rule or mute a built-in rule)\n  \
            gemini-unbox list                                            (Inspect authorized roots and command rules)\n  \
            gemini-unbox ui [status | show | hide | reset | lang]        (Manage capsule & live UI language: auto|zh|en)\n  \
            gemini-unbox env [list | set <K> <V> [--for <prog>] | unset] (Configure proxy or custom CLI env vars)\n  \
@@ -1423,5 +1588,20 @@ mod tests {
 
         let (_, _, cmd_lang_status) = parse_cli(&vec_s(&["ui", "lang"])).unwrap();
         assert!(matches!(cmd_lang_status, Subcommand::Ui(UiCmd::Lang(None))));
+
+        let (_, _, cmd_b_status) = parse_cli(&vec_s(&["builtin"])).unwrap();
+        assert!(matches!(
+            cmd_b_status,
+            Subcommand::Builtin(BuiltinAction::Status)
+        ));
+
+        let (_, _, cmd_b_off) = parse_cli(&vec_s(&["builtin", "off"])).unwrap();
+        assert!(matches!(cmd_b_off, Subcommand::Builtin(BuiltinAction::Off)));
+
+        let (_, _, cmd_b_reset) = parse_cli(&vec_s(&["builtin", "reset"])).unwrap();
+        assert!(matches!(
+            cmd_b_reset,
+            Subcommand::Builtin(BuiltinAction::Reset)
+        ));
     }
 }

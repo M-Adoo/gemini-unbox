@@ -514,6 +514,16 @@ unsafe fn rebuild_win32_ui(hwnd: HWND, g: &mut WinCompanionGlobal) {
                     }
                 }
 
+                let rules_hdr_w = if vm.rules_has_pager {
+                    lw - 186
+                } else {
+                    lw - 128
+                };
+                let builtin_btn_x = if vm.rules_has_pager {
+                    lw - 168
+                } else {
+                    lw - 110
+                };
                 add_ctrl(
                     hwnd,
                     g,
@@ -522,10 +532,23 @@ unsafe fn rebuild_win32_ui(hwnd: HWND, g: &mut WinCompanionGlobal) {
                     0,
                     14,
                     152 + y_off,
-                    lw - 90,
+                    rules_hdr_w,
                     18,
                     ui_f,
                     None,
+                );
+                add_ctrl(
+                    hwnd,
+                    g,
+                    "BUTTON",
+                    vm.win32_builtin_btn,
+                    0,
+                    builtin_btn_x,
+                    150 + y_off,
+                    94,
+                    20,
+                    ui_f,
+                    Some(UiAction::ToggleBuiltinReadonly),
                 );
                 if vm.rules_has_pager {
                     add_ctrl(

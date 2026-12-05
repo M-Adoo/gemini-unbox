@@ -70,6 +70,7 @@ pub fn reload_after_binary_update(final_dest: &Path, is_custom_dir: bool, quiet:
     if !is_custom_dir {
         match imp::install_launch_agent(final_dest) {
             Ok(session) => {
+                ensure_companion_running();
                 if !quiet {
                     println!(
                         "Reloaded macOS Aqua LaunchAgent ({}) -> session: {}",
@@ -84,6 +85,9 @@ pub fn reload_after_binary_update(final_dest: &Path, is_custom_dir: bool, quiet:
                 }
             }
         }
+    } else {
+        crate::ui::stop_companion_process();
+        crate::ui::spawn_companion_from_path(final_dest);
     }
 
     #[cfg(windows)]

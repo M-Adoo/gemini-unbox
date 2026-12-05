@@ -198,7 +198,7 @@ pub fn find_external_path_arg(
     None
 }
 
-fn extract_candidate_path_str(arg: &str) -> Option<&str> {
+pub(super) fn extract_candidate_path_str(arg: &str) -> Option<&str> {
     if arg.is_empty() || arg == "-" || arg == "--" {
         return None;
     }

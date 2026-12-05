@@ -202,6 +202,7 @@ struct MacCompanionGlobal {
     pending_promote: Option<PendingPromote>,
     pending_root_approve_ticks: u8,
     animate_toggle_delta: Option<f64>,
+    animate_builtin_toggle_delta: Option<f64>,
     celebrate_rules_badge: bool,
     celebrate_workspace_badge: bool,
 }
@@ -527,6 +528,7 @@ fn make_toggle_switch(
     font: &AnyObject,
     tooltip: &str,
     slide_delta: Option<f64>,
+    action: UiAction,
     g: &mut MacCompanionGlobal,
 ) -> Retained<AnyObject> {
     let toggle = make_layer_view(pill_cls, frame);
@@ -537,19 +539,21 @@ fn make_toggle_switch(
     let track_x = frame.size.width - track_w - 2.0;
     let track_y = ((frame.size.height - track_h) * 0.5).floor();
 
-    let lbl = single_line_label(
-        rect(
-            0.0,
-            ((frame.size.height - 16.0) * 0.5).floor(),
-            (track_x - 7.0).max(10.0),
-            16.0,
-        ),
-        label_text,
-        font,
-        label_color,
-        ALIGN_RIGHT,
-    );
-    add_subview(&toggle, &lbl);
+    if !label_text.is_empty() {
+        let lbl = single_line_label(
+            rect(
+                0.0,
+                ((frame.size.height - 16.0) * 0.5).floor(),
+                (track_x - 7.0).max(10.0),
+                16.0,
+            ),
+            label_text,
+            font,
+            label_color,
+            ALIGN_RIGHT,
+        );
+        add_subview(&toggle, &lbl);
+    }
 
     let track = make_layer_view(sub_cls, rect(track_x, track_y, track_w, track_h));
     if let Some(t_layer) = view_layer(&track) {
@@ -586,10 +590,8 @@ fn make_toggle_switch(
     add_subview(&track, &knob);
     add_subview(&toggle, &track);
 
-    g.action_map.push((
-        Retained::as_ptr(&toggle) as usize,
-        UiAction::ToggleAutoUpdate,
-    ));
+    g.action_map
+        .push((Retained::as_ptr(&toggle) as usize, action));
     toggle
 }
 
@@ -873,6 +875,7 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
     g.capsule_tint = None;
 
     let toggle_dx = g.animate_toggle_delta.take();
+    let builtin_toggle_dx = g.animate_builtin_toggle_delta.take();
     let celebrate_rules = g.celebrate_rules_badge;
     g.celebrate_rules_badge = false;
     let celebrate_workspace = g.celebrate_workspace_badge;
@@ -1253,6 +1256,7 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
                 &f_toggle,
                 vm.auto_update_tooltip,
                 toggle_dx,
+                UiAction::ToggleAutoUpdate,
                 g,
             );
             add_subview(&content_wrap, &toggle_auto);
@@ -1427,7 +1431,7 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
             );
             let item_count = match vm.active_tab {
                 DrawerTab::Recent => vm.drawer_recent.len() + pinned_root_n,
-                DrawerTab::Rules => vm.drawer_rules.len(),
+                DrawerTab::Rules => vm.drawer_rules.len() + 1,
                 DrawerTab::Workspace => vm.drawer_workspace.len() + pinned_root_n,
             };
             let doc_h = if item_count == 0 {
@@ -1692,8 +1696,104 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
                         }
                     }
                     DrawerTab::Rules => {
+                        // Row 0: Built-in Safe Read-Only Layer toggle card
+                        {
+                            let (b_rest, b_hover, b_border) = if vm.builtin_card.enabled {
+                                if dark {
+                                    (
+                                        (0.063, 0.420, 0.320, 0.22),
+                                        (0.063, 0.480, 0.360, 0.30),
+                                        (0.204, 0.827, 0.600, 0.36),
+                                    )
+                                } else {
+                                    (
+                                        (0.920, 0.985, 0.955, 0.88),
+                                        (0.945, 0.995, 0.970, 0.98),
+                                        (0.063, 0.680, 0.460, 0.32),
+                                    )
+                                }
+                            } else {
+                                (card_rest, card_hover, card_border)
+                            };
+                            let b_card =
+                                make_layer_view(classes.row_card, rect(0.0, 2.0, list_w, row_h));
+                            attach_hover_tracking(&b_card);
+                            set_tooltip(&b_card, vm.builtin_card.tooltip);
+                            if let Some(bl) = view_layer(&b_card) {
+                                set_layer_corner_radius(&bl, 11.0);
+                                set_layer_bg(&bl, b_rest);
+                                set_layer_border(&bl, 1.0, b_border);
+                            }
+                            let b_ic = make_symbol_or_label(
+                                rect(11.0, 14.0, 18.0, 18.0),
+                                if vm.builtin_card.enabled {
+                                    "checkmark.shield.fill"
+                                } else {
+                                    "shield.slash"
+                                },
+                                "🛡",
+                                12.5,
+                                0.34,
+                                if vm.builtin_card.enabled {
+                                    &emerald_fg
+                                } else {
+                                    &fg_muted
+                                },
+                            );
+                            add_subview(&b_card, &b_ic);
+
+                            let b_title = make_label(
+                                rect(35.0, 23.0, list_w - 92.0, 17.0),
+                                vm.builtin_card.title,
+                                &f_cmd,
+                                &fg_primary,
+                                ALIGN_LEFT,
+                                true,
+                                LINE_BREAK_TRUNCATE_TAIL,
+                            );
+                            let b_sub = make_label(
+                                rect(35.0, 6.0, list_w - 92.0, 15.0),
+                                &vm.builtin_card.subtitle,
+                                &f_sub,
+                                &fg_muted,
+                                ALIGN_LEFT,
+                                true,
+                                LINE_BREAK_TRUNCATE_TAIL,
+                            );
+                            add_subview(&b_card, &b_title);
+                            add_subview(&b_card, &b_sub);
+
+                            let toggle_builtin = make_toggle_switch(
+                                classes.pill,
+                                classes.sublayer,
+                                rect(list_w - 50.0, 11.0, 40.0, 24.0),
+                                "",
+                                vm.builtin_card.enabled,
+                                dark,
+                                &fg_primary,
+                                &f_toggle,
+                                vm.builtin_card.tooltip,
+                                builtin_toggle_dx,
+                                UiAction::ToggleBuiltinReadonly,
+                                g,
+                            );
+                            add_subview(&b_card, &toggle_builtin);
+
+                            let b_addr = Retained::as_ptr(&b_card) as usize;
+                            g.hover_map.push(HoverStyle {
+                                view_addr: b_addr,
+                                view: MainObj::new(&b_card),
+                                rest_bg: b_rest,
+                                hover_bg: b_hover,
+                                rest_border: Some((1.0, b_border)),
+                                hover_border: Some((1.0, b_border)),
+                                linked_reveal: None,
+                            });
+                            add_subview(&doc_view, &b_card);
+                        }
+
                         for (pos, item) in vm.drawer_rules.iter().enumerate() {
-                            let y = 2.0 + (pos as f64) * (row_h + row_gap);
+                            let y = 2.0 + ((pos + 1) as f64) * (row_h + row_gap);
                             let card =
                                 make_layer_view(classes.row_card, rect(0.0, y, list_w, row_h));
                             attach_hover_tracking(&card);
@@ -2211,6 +2311,13 @@ unsafe extern "C-unwind" fn pill_mouse_up(this: *const AnyObject, _cmd: Sel, ev:
                 let was_on = g.ctrl.snapshot.auto_update_enabled;
                 if g.ctrl.handle_action(act, None) {
                     g.animate_toggle_delta = Some(if was_on { -16.0 } else { 16.0 });
+                    autoreleasepool(|_| rebuild_panel_ui(panel, &mut g, TransitionKind::None));
+                }
+            }
+            UiAction::ToggleBuiltinReadonly => {
+                let was_on = g.ctrl.snapshot.builtin_readonly_enabled;
+                if g.ctrl.handle_action(act, None) {
+                    g.animate_builtin_toggle_delta = Some(if was_on { -16.0 } else { 16.0 });
                     autoreleasepool(|_| rebuild_panel_ui(panel, &mut g, TransitionKind::None));
                 }
             }
@@ -2745,6 +2852,7 @@ pub fn run_macos_companion(policy: PolicyConfig) -> Result<(), String> {
             pending_promote: None,
             pending_root_approve_ticks: 0,
             animate_toggle_delta: None,
+            animate_builtin_toggle_delta: None,
             celebrate_rules_badge: false,
             celebrate_workspace_badge: false,
         };
@@ -3058,6 +3166,36 @@ mod tests {
                         subline,
                         w,
                         seg_w - 24.0
+                    );
+                }
+
+                let f_cmd = mono_font(11.6, 0.22);
+                let b_title_w = measure_label_width(vm.builtin_card.title, &f_cmd);
+                assert!(
+                    b_title_w <= (seg_w - 92.0),
+                    "builtin card title '{}' ({:.1}pt) exceeds {:.1}pt",
+                    vm.builtin_card.title,
+                    b_title_w,
+                    seg_w - 92.0
+                );
+                for sub_variant in [
+                    vm.builtin_card.subtitle.as_str(),
+                    lang.pick(
+                        "授权目录内默认放行 · 已单独屏蔽 12 项",
+                        "Active in trusted folders · 12 muted",
+                    ),
+                    lang.pick(
+                        "已关闭 · 只读命令需手动确认或单独加白名单",
+                        "Disabled · Read-only commands require approval",
+                    ),
+                ] {
+                    let b_sub_w = measure_label_width(sub_variant, &f_sub);
+                    assert!(
+                        b_sub_w <= (seg_w - 92.0),
+                        "builtin card subtitle '{}' ({:.1}pt) exceeds {:.1}pt",
+                        sub_variant,
+                        b_sub_w,
+                        seg_w - 92.0
                     );
                 }
 
