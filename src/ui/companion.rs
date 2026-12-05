@@ -330,21 +330,21 @@ pub struct CompanionViewModel {
     #[cfg_attr(not(test), allow(dead_code))]
     pub lang: UiLang,
     pub mode: PanelMode,
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub active_tab: DrawerTab,
     #[cfg_attr(not(windows), allow(dead_code))]
     pub collapsed_badge: String,
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub collapsed_pending_pill: Option<String>,
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub collapsed_update_pill: Option<String>,
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub collapsed_hover_tooltip: String,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub active_cmd_label: Option<String>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub aqua_ready: bool,
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub aqua_status_badge: &'static str,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub version_text: &'static str,
@@ -354,7 +354,7 @@ pub struct CompanionViewModel {
     pub auto_update_label: &'static str,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub auto_update_enabled: bool,
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub auto_update_tooltip: &'static str,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub collapse_tooltip: &'static str,
@@ -362,39 +362,39 @@ pub struct CompanionViewModel {
     pub win32_collapse_btn: &'static str,
     pub update_banner: Option<UpdateBannerVm>,
     // Drawer tab titles, counts & full unpaginated item lists (macOS Dynamic Prism Island)
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub tab_recent_title: &'static str,
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub tab_rules_title: &'static str,
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub tab_workspace_title: &'static str,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub recent_total: usize,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub rules_total: usize,
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub workspace_total: usize,
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub empty_recent_headline: &'static str,
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub empty_recent_subline: &'static str,
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub empty_rules_headline: &'static str,
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub empty_rules_subline: &'static str,
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub empty_workspace_headline: &'static str,
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub empty_workspace_subline: &'static str,
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub promote_exact_btn: &'static str,
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub promote_prefix_btn: &'static str,
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub promoted_done_btn: &'static str,
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub client_review_tag: &'static str,
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub dynamic_onetime_tag: &'static str,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub dismiss_recent_tooltip: &'static str,
@@ -402,15 +402,15 @@ pub struct CompanionViewModel {
     pub revoke_rule_tooltip: &'static str,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub remove_item_tooltip: &'static str,
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub footer_hint: &'static str,
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub add_folder_btn: &'static str,
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub drawer_recent: Vec<RecentDrawerItemVm>,
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub drawer_rules: Vec<RuleDrawerItemVm>,
-    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub drawer_workspace: Vec<WorkspaceDrawerItemVm>,
     // Win32 compact paged sections
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -460,7 +460,7 @@ pub struct RecentRowVm {
     pub can_promote: bool,
 }
 
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub struct RecentDrawerItemVm {
     pub index: usize,
     pub command: String,
@@ -469,7 +469,7 @@ pub struct RecentDrawerItemVm {
     pub status: RecentItemStatus,
 }
 
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub struct RuleDrawerItemVm {
     pub index: usize,
     pub command: String,
@@ -478,13 +478,13 @@ pub struct RuleDrawerItemVm {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub enum WorkspaceItemKind {
     RootFolder,
     EnvVariable,
 }
 
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub struct WorkspaceDrawerItemVm {
     pub kind: WorkspaceItemKind,
     pub title: String,
@@ -771,7 +771,7 @@ impl CompanionController {
         }
     }
 
-    #[cfg_attr(not(any(target_os = "macos", windows, test)), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub fn view_model(&self) -> CompanionViewModel {
         self.view_model_for_lang(system_ui_lang())
     }
