@@ -414,6 +414,29 @@ pub fn is_macos_aqua_session() -> bool {
     macos_session_name() == "Aqua"
 }
 
+/// Detect whether the current process is confined inside a macOS Seatbelt sandbox
+/// (such as Gemini Desktop App's MCP stdio subprocess, which reports `"Aqua"` via
+/// `launchctl managername` yet cannot connect to WindowServer to render `NSPanel` windows).
+#[cfg(target_os = "macos")]
+pub fn is_macos_sandboxed() -> bool {
+    unsafe extern "C" {
+        fn sandbox_check(
+            pid: libc::pid_t,
+            operation: *const libc::c_char,
+            sandbox_filter_type: libc::c_int,
+        ) -> libc::c_int;
+    }
+    // SANDBOX_FILTER_NONE = 0: returns >0 when sandboxed, 0 when unsandboxed.
+    unsafe { sandbox_check(libc::getpid(), std::ptr::null(), 0) > 0 }
+}
+
+/// True only when running inside an unsandboxed macOS `Aqua` GUI session capable of
+/// connecting to WindowServer to render `NSPanel` companion capsules and toast banners.
+#[cfg(target_os = "macos")]
+pub fn can_host_macos_gui() -> bool {
+    is_macos_aqua_session() && !is_macos_sandboxed()
+}
+
 #[cfg(target_os = "macos")]
 fn discover_macos_ssh_auth_sock() -> Option<String> {
     let out = Command::new("/bin/launchctl")

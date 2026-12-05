@@ -6,6 +6,7 @@
 use crate::env_bridge::{EnvBridge, default_env_bridge_path, mask_secret};
 use crate::exec;
 use crate::fs_store::{now_unix_secs, sha256_file_hex};
+use crate::i18n::{parse_lang_tag, system_ui_lang_with_source};
 use crate::installer::{
     cleanup_default_install_dir, cleanup_stale_old_binaries, install_binary_atomically,
 };
@@ -35,6 +36,7 @@ enum UiCmd {
     Show,
     Hide,
     Reset,
+    Lang(Option<String>),
     Toast,
 }
 
@@ -540,10 +542,11 @@ fn parse_subcommand(
                 "show" => UiCmd::Show,
                 "hide" => UiCmd::Hide,
                 "reset" => UiCmd::Reset,
+                "lang" => UiCmd::Lang(tail.get(1).cloned()),
                 "toast" => UiCmd::Toast,
                 other => {
                     return Err(format!(
-                        "unknown 'ui' action '{}' (expected: status, show, hide, reset, or toast)",
+                        "unknown 'ui' action '{}' (expected: status, show, hide, reset, lang, or toast)",
                         other
                     ));
                 }
@@ -837,12 +840,19 @@ fn cmd_ui(policy: &PolicyConfig, action: UiCmd) -> Result<(), String> {
         UiCmd::Status => {
             let st = ui::load_saved_ui_state();
             let vis = if st.hidden { "hidden" } else { "enabled" };
+            let (lang, lang_src) = system_ui_lang_with_source();
             println!(
                 "Companion capsule: {} (bottom-right offset: right={}pt, bottom={}pt in {})",
                 vis,
                 st.right_inset,
                 st.bottom_offset,
                 ui::ui_state_path().display()
+            );
+            println!(
+                "UI Language   : {} [{}] ({})",
+                lang.label(),
+                lang.code(),
+                lang_src
             );
             for line in ui::diagnose_companion_runtime(policy) {
                 println!("{}", line);
@@ -870,6 +880,48 @@ fn cmd_ui(policy: &PolicyConfig, action: UiCmd) -> Result<(), String> {
                 ui::DEFAULT_RIGHT_INSET,
                 ui::DEFAULT_BOTTOM_OFFSET
             );
+            Ok(())
+        }
+        UiCmd::Lang(target_opt) => {
+            match target_opt.as_deref().map(str::trim) {
+                None | Some("") | Some("status") => {
+                    let (lang, src) = system_ui_lang_with_source();
+                    println!("UI Language : {} [{}] ({})", lang.label(), lang.code(), src);
+                    println!("Switch live : gemini-unbox ui lang [auto | zh | en]");
+                }
+                Some(raw)
+                    if matches!(
+                        raw.to_ascii_lowercase().as_str(),
+                        "auto" | "system" | "default" | "os"
+                    ) =>
+                {
+                    ui::set_ui_lang_override(None)?;
+                    runner::ensure_companion_running();
+                    let (lang, src) = system_ui_lang_with_source();
+                    println!(
+                        "UI Language : {} [{}] (following host OS: {})",
+                        lang.label(),
+                        lang.code(),
+                        src
+                    );
+                }
+                Some(raw) => {
+                    let Some(lang) = parse_lang_tag(raw) else {
+                        return Err(format!(
+                            "invalid UI language '{}' (expected: auto, zh, or en)",
+                            raw
+                        ));
+                    };
+                    ui::set_ui_lang_override(Some(lang))?;
+                    runner::ensure_companion_running();
+                    println!(
+                        "UI Language : {} [{}] (saved to {}; live capsule switches automatically)",
+                        lang.label(),
+                        lang.code(),
+                        ui::ui_state_path().display()
+                    );
+                }
+            }
             Ok(())
         }
         UiCmd::Toast => {
@@ -1044,7 +1096,7 @@ fn print_interactive_welcome(policy: &PolicyConfig, cli_roots: &[PathBuf]) {
     println!("  gemini-unbox env set K V        Configure proxy or custom CLI env (--for <prog>)");
     println!("  gemini-unbox doctor             Verify roots, Aqua runner & host toolchains");
     println!("  gemini-unbox list               Show authorized roots and command rules");
-    println!("  gemini-unbox ui [show|hide|reset] Manage bottom-right companion capsule");
+    println!("  gemini-unbox ui [lang|show|hide] Manage capsule & live UI language (auto|zh|en)");
     println!("  gemini-unbox uninstall          Remove binary and macOS LaunchAgent\n");
     print_gemini_app_card(policy, cli_roots, None, false);
 }
@@ -1157,11 +1209,18 @@ fn cmd_doctor(policy: &PolicyConfig) {
     }
 
     let ui_st = ui::load_saved_ui_state();
+    let (ui_lang, ui_lang_src) = system_ui_lang_with_source();
     println!(
         "Companion UI  : {} (bottom-right: right={}pt, bottom={}pt)",
         if ui_st.hidden { "hidden" } else { "enabled" },
         ui_st.right_inset,
         ui_st.bottom_offset
+    );
+    println!(
+        "UI Language   : {} [{}] ({})",
+        ui_lang.label(),
+        ui_lang.code(),
+        ui_lang_src
     );
 
     let up_st = update::load_update_state();
@@ -1270,7 +1329,7 @@ fn print_help() {
            gemini-unbox allow [--exact] <program> [args...]             (Add a prefix or exact command rule)\n  \
            gemini-unbox revoke <program> [args...]                      (Remove a saved command rule)\n  \
            gemini-unbox list                                            (Inspect authorized roots and command rules)\n  \
-           gemini-unbox ui [status | show | hide | reset]               (Manage bottom-right companion capsule)\n  \
+           gemini-unbox ui [status | show | hide | reset | lang]        (Manage capsule & live UI language: auto|zh|en)\n  \
            gemini-unbox env [list | set <K> <V> [--for <prog>] | unset] (Configure proxy or custom CLI env vars)\n  \
            gemini-unbox setup                                           (Print setup card & copy Command path)\n  \
            gemini-unbox copy-desc                                       (Copy recommended Gemini App Description)\n  \
@@ -1286,7 +1345,8 @@ fn print_help() {
            GEMINI_UNBOX_ALLOWED_ROOTS   Path-list of workspace roots (':' on macOS, ';' on Windows)\n  \
            GEMINI_UNBOX_ALLOWLIST_PATH  Custom allowlist JSON path\n  \
            GEMINI_UNBOX_ENV_PATH        Custom env overrides JSON path\n  \
-           GEMINI_UNBOX_INSTALL_DIR     Custom install directory (default: ~/.local/bin)",
+           GEMINI_UNBOX_INSTALL_DIR     Custom install directory (default: ~/.local/bin)\n  \
+           GEMINI_UNBOX_LANG            Override UI language ('zh' or 'en'; defaults to OS language)",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -1354,5 +1414,14 @@ mod tests {
 
         let (_, _, cmd_ui) = parse_cli(&vec_s(&["ui", "show"])).unwrap();
         assert!(matches!(cmd_ui, Subcommand::Ui(UiCmd::Show)));
+
+        let (_, _, cmd_lang) = parse_cli(&vec_s(&["ui", "lang", "zh"])).unwrap();
+        match cmd_lang {
+            Subcommand::Ui(UiCmd::Lang(Some(v))) => assert_eq!(v, "zh"),
+            _ => panic!("expected UiCmd::Lang(Some(\"zh\"))"),
+        }
+
+        let (_, _, cmd_lang_status) = parse_cli(&vec_s(&["ui", "lang"])).unwrap();
+        assert!(matches!(cmd_lang_status, Subcommand::Ui(UiCmd::Lang(None))));
     }
 }

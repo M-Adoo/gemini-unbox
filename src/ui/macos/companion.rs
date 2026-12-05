@@ -8,9 +8,9 @@
 //!   promotion pill (hidden when 0), Aqua Keychain live dot, and coral-orange `vX.Y.Z ↑` update pill.
 //! - **120Hz QuartzCore GPU Spring Transitions**: Single-frame `NSPanel` placement + out-of-process
 //!   GPU `CASpringAnimation` anchored to the bottom-right corner (zero `setFrame:` resize stutter).
-//! - **3-Tab Segmented Drawer + Inertial `NSScrollView`**: Smooth overlay-scrolled cards for
-//!   `⚡ 待提权`, `🛡 白名单`, and `📁 目录环境`, with row hover highlights, hover-revealed
-//!   revoke buttons, animated sliding toggle thumb, and `+ 免确认 -> ✓ 已加入` celebration.
+//! - **3-Tab Segmented Drawer + Inertial `NSScrollView`**: Smooth overlay-scrolled cards localized
+//!   automatically in Chinese (`⚡ 待提权` / `🛡 白名单` / `📁 目录环境`) and English
+//!   (`⚡ Pending` / `🛡 Allowlist` / `📁 Workspace`) following macOS System Settings.
 
 use super::kit::{
     ALIGN_CENTER, ALIGN_LEFT, ALIGN_RIGHT, LINE_BREAK_TRUNCATE_MIDDLE, LINE_BREAK_TRUNCATE_TAIL,
@@ -23,6 +23,7 @@ use super::kit::{
     set_tooltip, shared_app, size, srgb, stop_app_loop, sys_font, view_layer,
 };
 use crate::fs_store::{ProcessFileLock, is_gemini_unbox_process, write_private_bytes_atomic};
+use crate::i18n::{UiLang, system_ui_lang};
 use crate::policy::PolicyConfig;
 use crate::ui::companion::{
     CompanionController, CompanionViewModel, DrawerTab, RecentItemStatus, UPDATE_CHECK_TICK_STRIDE,
@@ -31,7 +32,7 @@ use crate::ui::companion::{
 };
 use crate::ui::geometry::{
     LogicalRect, OriginYAxis, PanelMode, clamp_drag_and_compute_offsets, compute_anchored_rect,
-    is_gemini_window_label, is_occluded_by_front_windows,
+    intersection_area, is_gemini_window_label, is_occluded_by_front_windows,
 };
 use crate::ui::pick_workspace_folder;
 use objc2::rc::{Retained, autoreleasepool};
@@ -43,7 +44,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 const CAPSULE_H: f64 = 34.0;
-const EXPANDED_W: f64 = 382.0;
+const EXPANDED_W: f64 = 444.0;
 const EXPANDED_BASE_H: f64 = 424.0;
 const EXPANDED_UPD_EXTRA_H: f64 = 44.0;
 
@@ -143,12 +144,13 @@ struct MacCompanionGlobal {
     ctrl: CompanionController,
     panel: Option<MainObj>,
     anim_target: Option<MainObj>,
+    activity_token: Option<MainObj>,
     right_inset: f64,
     bottom_offset: f64,
-    locked_win_num: isize,
     last_gem: Option<HostWindowInfo>,
     hidden_by_tracker: bool,
     last_dark: bool,
+    last_lang: UiLang,
     drag_start_mouse: NSPoint,
     drag_start_origin: NSPoint,
     dragging_active: bool,
@@ -205,6 +207,46 @@ fn dimensions_for_vm(vm: &CompanionViewModel) -> (f64, f64) {
     }
 }
 
+/// Intersect a host window rectangle with its containing `NSScreen`'s `visibleFrame`
+/// so the capsule never slips underneath the macOS Dock or menu bar.
+fn clamp_to_screen_visible_frame(gem_rect: LogicalRect) -> LogicalRect {
+    unsafe {
+        let screens: Option<Retained<AnyObject>> = msg_send![class!(NSScreen), screens];
+        let Some(screens) = screens else {
+            return gem_rect;
+        };
+        let count: usize = msg_send![&screens, count];
+        let mut best_vis: Option<LogicalRect> = None;
+        let mut best_area = 0.0f64;
+        for i in 0..count {
+            let scr: Retained<AnyObject> = msg_send![&screens, objectAtIndex: i];
+            let f: NSRect = msg_send![&scr, frame];
+            let s_rect = LogicalRect::new(f.origin.x, f.origin.y, f.size.width, f.size.height);
+            let area = intersection_area(gem_rect, s_rect);
+            if area > best_area {
+                best_area = area;
+                let vf: NSRect = msg_send![&scr, visibleFrame];
+                best_vis = Some(LogicalRect::new(
+                    vf.origin.x,
+                    vf.origin.y,
+                    vf.size.width,
+                    vf.size.height,
+                ));
+            }
+        }
+        if let Some(vf) = best_vis {
+            let x1 = gem_rect.x.max(vf.x);
+            let y1 = gem_rect.y.max(vf.y);
+            let x2 = gem_rect.right().min(vf.right());
+            let y2 = gem_rect.far_y().min(vf.far_y());
+            if x2 - x1 >= 200.0 && y2 - y1 >= 120.0 {
+                return LogicalRect::new(x1, y1, x2 - x1, y2 - y1);
+            }
+        }
+        gem_rect
+    }
+}
+
 fn anchored_rect_for_vm(
     vm: &CompanionViewModel,
     right_inset: f64,
@@ -224,7 +266,7 @@ fn anchored_rect_for_vm(
         right_inset,
         bottom_offset,
         12.0,
-        gem.map(|g| g.rect),
+        gem.map(|g| clamp_to_screen_visible_frame(g.rect)),
         fallback,
     )
 }
@@ -273,7 +315,7 @@ fn dict_number_f64(dict: &AnyObject, key: &NSString) -> Option<f64> {
     }
 }
 
-fn scan_onscreen_windows(locked_win_num: isize) -> (Option<HostWindowInfo>, Vec<LogicalRect>) {
+fn scan_onscreen_windows() -> (Option<HostWindowInfo>, Vec<LogicalRect>) {
     let primary_h = primary_screen_height();
 
     let Some(info_arr) = (unsafe { Retained::from_raw(CGWindowListCopyWindowInfo(17, 0)) }) else {
@@ -294,7 +336,7 @@ fn scan_onscreen_windows(locked_win_num: isize) -> (Option<HostWindowInfo>, Vec<
 
     let count: usize = unsafe { msg_send![&info_arr, count] };
     let mut above_rects = Vec::new();
-    let mut found = None;
+    let mut candidates: Vec<(HostWindowInfo, usize)> = Vec::new();
 
     for i in 0..count {
         let dict: Retained<AnyObject> = unsafe { msg_send![&info_arr, objectAtIndex: i] };
@@ -322,31 +364,41 @@ fn scan_onscreen_windows(locked_win_num: isize) -> (Option<HostWindowInfo>, Vec<
         let lrect = LogicalRect::new(cg_x, primary_h - (cg_y + cg_h), cg_w, cg_h);
         let win_num = dict_number_isize(&dict, key_num).unwrap_or(0);
 
-        if locked_win_num > 0 && win_num == locked_win_num {
-            found = Some(HostWindowInfo {
-                window_number: win_num,
-                rect: lrect,
-            });
-            break;
-        }
-
         let owner_ns: Option<Retained<NSString>> =
             unsafe { msg_send![&dict, objectForKey: key_owner] };
         let owner = owner_ns.map(|s| s.to_string()).unwrap_or_default();
         if is_gemini_window_label(&owner) {
-            if locked_win_num <= 0 && cg_w >= 320.0 && cg_h >= 240.0 {
-                found = Some(HostWindowInfo {
-                    window_number: win_num,
-                    rect: lrect,
-                });
-                break;
+            if cg_w >= 320.0 && cg_h >= 240.0 {
+                candidates.push((
+                    HostWindowInfo {
+                        window_number: win_num,
+                        rect: lrect,
+                    },
+                    above_rects.len(),
+                ));
             }
             continue;
         }
         above_rects.push(lrect);
     }
 
-    (found, above_rects)
+    // Prefer the frontmost Gemini window that isn't majority-occluded across multi-monitor setups;
+    // fall back to the frontmost Gemini window if all Gemini windows are currently covered.
+    if let Some(&(best_gem, above_len)) = candidates
+        .iter()
+        .find(|&&(gem, n)| {
+            let gem_area = gem.rect.area().max(1.0);
+            !above_rects[..n]
+                .iter()
+                .any(|r| intersection_area(*r, gem.rect) > gem_area * 0.55)
+        })
+        .or_else(|| candidates.first())
+    {
+        above_rects.truncate(above_len);
+        return (Some(best_gem), above_rects);
+    }
+
+    (None, Vec::new())
 }
 
 fn single_line_label(
@@ -444,7 +496,7 @@ fn make_toggle_switch(
         rect(
             0.0,
             ((frame.size.height - 16.0) * 0.5).floor(),
-            (track_x - 6.0).max(10.0),
+            (track_x - 7.0).max(10.0),
             16.0,
         ),
         label_text,
@@ -555,11 +607,11 @@ fn make_drawer_tab(
     let cnt_str = count.to_string();
     let f_cnt = mono_font(10.2, 0.28);
     let badge_w = (measure_label_width(&cnt_str, &f_cnt) + 8.0).max(18.0);
-    let title_w = (frame.size.width - badge_w - 14.0).max(44.0);
+    let title_w = (frame.size.width - badge_w - 10.0).max(44.0);
 
-    let f_tab = sys_font(11.3, if is_active { 0.38 } else { 0.22 });
+    let f_tab = sys_font(11.0, if is_active { 0.38 } else { 0.22 });
     let lbl = single_line_label(
-        rect(5.0, 5.0, title_w, 16.0),
+        rect(4.0, 5.0, title_w, 16.0),
         title,
         &f_tab,
         &fg,
@@ -569,7 +621,7 @@ fn make_drawer_tab(
 
     let badge = make_layer_view(
         sub_cls,
-        rect(frame.size.width - badge_w - 6.0, 5.0, badge_w, 16.0),
+        rect(frame.size.width - badge_w - 5.0, 5.0, badge_w, 16.0),
     );
     let badge_bg = if is_active {
         if dark {
@@ -616,7 +668,9 @@ fn make_drawer_tab(
 fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: TransitionKind) {
     let app = shared_app();
     let dark = is_dark_mode(&app);
+    let lang = system_ui_lang();
     g.last_dark = dark;
+    g.last_lang = lang;
     let classes = ensure_classes();
     PRESSED_PILL_PTR.store(0, Ordering::SeqCst);
     g.action_map.clear();
@@ -627,7 +681,7 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
     let celebrate_rules = g.celebrate_rules_badge;
     g.celebrate_rules_badge = false;
 
-    let vm = g.ctrl.view_model();
+    let vm = g.ctrl.view_model_for_lang(lang);
     let target_lrect = anchored_rect_for_vm(&vm, g.right_inset, g.bottom_offset, g.last_gem);
     let (w, h) = (target_lrect.w, target_lrect.h);
     let radius = if vm.mode == PanelMode::Collapsed {
@@ -798,9 +852,14 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
         PanelMode::Expanded => {
             g.drag_click_expand = false;
 
-            // 1. Header Bar (top 48pt, dynamically measured so zero text ever clips)
+            // 1. Header Bar (top 48pt, dynamically measured so zero text ever overlaps in Zh or En)
             let hdr_y = h - 48.0;
-            let drag_hdr = alloc_init_frame(classes.drag, rect(0.0, hdr_y, w - 152.0, 48.0));
+            let f_toggle = sys_font(11.2, 0.26);
+            let toggle_lbl_w = measure_label_width(vm.auto_update_label, &f_toggle).ceil();
+            let toggle_w = toggle_lbl_w + 45.0;
+            let toggle_x = (w - 49.0 - toggle_w).round();
+            let drag_w = (toggle_x - 8.0).max(160.0);
+            let drag_hdr = alloc_init_frame(classes.drag, rect(0.0, hdr_y, drag_w, 48.0));
 
             let gem = make_prism_badge(
                 rect(15.0, 13.0, 22.0, 22.0),
@@ -815,7 +874,7 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
             let f_title = sys_font(14.2, 0.46);
             let title_w = measure_label_width("Unbox", &f_title);
             let brand_lbl = single_line_label(
-                rect(44.0, 14.0, title_w, 20.0),
+                rect(43.0, 14.0, title_w, 20.0),
                 "Unbox",
                 &f_title,
                 &fg_primary,
@@ -823,7 +882,7 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
             );
             add_subview(&drag_hdr, &brand_lbl);
 
-            let ver_x = 44.0 + title_w + 5.0;
+            let ver_x = 43.0 + title_w + 4.0;
             let f_ver = mono_font(11.0, 0.20);
             let ver_w = measure_label_width(vm.version_text, &f_ver);
             let ver_lbl = single_line_label(
@@ -835,47 +894,46 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
             );
             add_subview(&drag_hdr, &ver_lbl);
 
-            let aqua_txt = if vm.aqua_ready {
-                "● Aqua 在线"
-            } else {
-                "● 独立会话"
-            };
             let f_aqua = sys_font(10.2, 0.36);
-            let aqua_w = (measure_label_width(aqua_txt, &f_aqua) + 12.0).max(66.0);
-            let aqua_x = ver_x + ver_w + 7.0;
-            let aqua_badge = make_layer_view(classes.sublayer, rect(aqua_x, 14.5, aqua_w, 19.0));
-            if let Some(al) = view_layer(&aqua_badge) {
-                set_layer_corner_radius(&al, 9.5);
-                if vm.aqua_ready {
-                    set_layer_bg(&al, (0.063, 0.725, 0.506, 0.16));
-                    set_layer_border(&al, 0.8, (0.204, 0.827, 0.600, 0.36));
-                } else {
-                    set_layer_bg(&al, (0.960, 0.620, 0.140, 0.16));
-                    set_layer_border(&al, 0.8, (0.960, 0.620, 0.140, 0.36));
+            let raw_aqua_w = (measure_label_width(vm.aqua_status_badge, &f_aqua) + 10.0).max(66.0);
+            let aqua_x = ver_x + ver_w + 6.0;
+            let max_aqua_w = (drag_w - aqua_x - 2.0).max(0.0);
+            if max_aqua_w >= 54.0 {
+                let aqua_w = raw_aqua_w.min(max_aqua_w);
+                let aqua_badge =
+                    make_layer_view(classes.sublayer, rect(aqua_x, 14.5, aqua_w, 19.0));
+                if let Some(al) = view_layer(&aqua_badge) {
+                    set_layer_corner_radius(&al, 9.5);
+                    if vm.aqua_ready {
+                        set_layer_bg(&al, (0.063, 0.725, 0.506, 0.16));
+                        set_layer_border(&al, 0.8, (0.204, 0.827, 0.600, 0.36));
+                    } else {
+                        set_layer_bg(&al, (0.960, 0.620, 0.140, 0.16));
+                        set_layer_border(&al, 0.8, (0.960, 0.620, 0.140, 0.36));
+                    }
                 }
+                let aqua_lbl = single_line_label(
+                    rect(0.0, 2.0, aqua_w, 15.0),
+                    vm.aqua_status_badge,
+                    &f_aqua,
+                    if vm.aqua_ready {
+                        &emerald_fg
+                    } else {
+                        &fg_muted
+                    },
+                    ALIGN_CENTER,
+                );
+                let _ = fitting_width(&aqua_lbl);
+                add_subview(&aqua_badge, &aqua_lbl);
+                add_subview(&drag_hdr, &aqua_badge);
             }
-            let aqua_lbl = single_line_label(
-                rect(0.0, 2.0, aqua_w, 15.0),
-                aqua_txt,
-                &f_aqua,
-                if vm.aqua_ready {
-                    &emerald_fg
-                } else {
-                    &fg_muted
-                },
-                ALIGN_CENTER,
-            );
-            let _ = fitting_width(&aqua_lbl);
-            add_subview(&aqua_badge, &aqua_lbl);
-            add_subview(&drag_hdr, &aqua_badge);
             add_subview(&content_wrap, &drag_hdr);
 
-            let f_toggle = sys_font(11.2, 0.26);
             let toggle_auto = make_toggle_switch(
                 classes.pill,
                 classes.sublayer,
-                rect(w - 148.0, h - 36.0, 98.0, 24.0),
-                "自动更新",
+                rect(toggle_x, h - 36.0, toggle_w, 24.0),
+                vm.auto_update_label,
                 vm.auto_update_enabled,
                 dark,
                 if vm.auto_update_enabled {
@@ -910,7 +968,7 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
                 UiAction::Collapse,
                 g,
             );
-            set_tooltip(&btn_fold, "收起为右下角灵动胶囊");
+            set_tooltip(&btn_fold, vm.collapse_tooltip);
             add_subview(&content_wrap, &btn_fold);
 
             // 2. Optional Update Banner
@@ -940,9 +998,12 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
                 );
                 add_subview(&banner, &shield_ic);
 
+                let f_upg = sys_font(11.2, 0.36);
+                let upg_btn_w =
+                    (measure_label_width(banner_vm.button_title, &f_upg).ceil() + 20.0).max(74.0);
                 let f_banner = sys_font(11.4, 0.28);
                 let b_lbl = make_label(
-                    rect(32.0, 9.0, w - 146.0, 18.0),
+                    rect(32.0, 9.0, w - 74.0 - upg_btn_w, 18.0),
                     &banner_vm.message,
                     &f_banner,
                     &fg_primary,
@@ -953,7 +1014,6 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
                 add_subview(&banner, &b_lbl);
                 add_subview(&content_wrap, &banner);
 
-                let f_upg = sys_font(11.2, 0.36);
                 let (upg_rest, upg_hover) = if banner_vm.is_updating {
                     ((0.180, 0.340, 0.720, 0.62), (0.180, 0.340, 0.720, 0.62))
                 } else {
@@ -961,7 +1021,7 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
                 };
                 let btn_upg = make_interactive_pill(
                     classes.pill,
-                    rect(w - 96.0, banner_y + 6.0, 74.0, 24.0),
+                    rect(w - 22.0 - upg_btn_w, banner_y + 6.0, upg_btn_w, 24.0),
                     12.0,
                     banner_vm.button_title,
                     upg_rest,
@@ -997,7 +1057,7 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
                 classes.pill,
                 classes.sublayer,
                 rect(3.0, 3.0, tab_w, 26.0),
-                "⚡ 待提权",
+                vm.tab_recent_title,
                 vm.recent_total,
                 vm.active_tab == DrawerTab::Recent,
                 false,
@@ -1009,7 +1069,7 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
                 classes.pill,
                 classes.sublayer,
                 rect(4.0 + tab_w, 3.0, tab_w, 26.0),
-                "🛡 白名单",
+                vm.tab_rules_title,
                 vm.rules_total,
                 vm.active_tab == DrawerTab::Rules,
                 celebrate_rules,
@@ -1021,7 +1081,7 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
                 classes.pill,
                 classes.sublayer,
                 rect(5.0 + tab_w * 2.0, 3.0, seg_w - 8.0 - tab_w * 2.0, 26.0),
-                "📁 目录环境",
+                vm.tab_workspace_title,
                 vm.workspace_total,
                 vm.active_tab == DrawerTab::Workspace,
                 false,
@@ -1097,20 +1157,20 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
                     DrawerTab::Recent => (
                         "sparkles",
                         "✨",
-                        "暂无待提权的手动命令",
-                        "首次通过官方确认卡片允许后会自动记录在此，支持一键免确认",
+                        vm.empty_recent_headline,
+                        vm.empty_recent_subline,
                     ),
                     DrawerTab::Rules => (
                         "checkmark.shield",
                         "🛡",
-                        "尚未配置免确认白名单",
-                        "在「待提权」抽屉点击 + 免确认，或通过 CLI allow 添加规则",
+                        vm.empty_rules_headline,
+                        vm.empty_rules_subline,
                     ),
                     DrawerTab::Workspace => (
                         "folder.badge.plus",
                         "📁",
-                        "尚未添加授权工作区目录",
-                        "点击右下角「+ 授权目录」选择项目目录，即刻解锁宿主机工具链",
+                        vm.empty_workspace_headline,
+                        vm.empty_workspace_subline,
                     ),
                 };
                 let ic = make_symbol_or_label(
@@ -1122,14 +1182,14 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
                     &fg_muted,
                 );
                 let h_lbl = single_line_label(
-                    rect(16.0, 36.0, list_w - 32.0, 18.0),
+                    rect(12.0, 36.0, list_w - 24.0, 18.0),
                     headline,
                     &sys_font(12.0, 0.32),
                     &fg_primary,
                     ALIGN_CENTER,
                 );
                 let s_lbl = single_line_label(
-                    rect(16.0, 14.0, list_w - 32.0, 16.0),
+                    rect(12.0, 14.0, list_w - 24.0, 16.0),
                     subline,
                     &f_sub,
                     &fg_muted,
@@ -1155,7 +1215,7 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
                             }
 
                             let cmd_lbl = make_label(
-                                rect(12.0, 23.0, list_w - 126.0, 17.0),
+                                rect(12.0, 23.0, list_w - 132.0, 17.0),
                                 &item.command,
                                 &f_cmd,
                                 &fg_primary,
@@ -1164,7 +1224,7 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
                                 LINE_BREAK_TRUNCATE_TAIL,
                             );
                             let sub_lbl = make_label(
-                                rect(12.0, 6.0, list_w - 126.0, 15.0),
+                                rect(12.0, 6.0, list_w - 132.0, 15.0),
                                 &item.subtitle,
                                 &f_sub,
                                 &fg_muted,
@@ -1183,14 +1243,14 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
                             match item.status {
                                 RecentItemStatus::Promotable { is_exact } => {
                                     let idle_label = if is_exact {
-                                        "+ 精确放行"
+                                        vm.promote_exact_btn
                                     } else {
-                                        "+ 免确认"
+                                        vm.promote_prefix_btn
                                     };
                                     let (btn_txt, b_rest, b_hover, b_bdr, txt_col) = if is_promoting
                                     {
                                         (
-                                            "✓ 已加入",
+                                            vm.promoted_done_btn,
                                             (0.063, 0.725, 0.506, 0.24),
                                             (0.063, 0.725, 0.506, 0.32),
                                             Some((1.0, (0.204, 0.827, 0.600, 0.55))),
@@ -1215,7 +1275,7 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
                                     };
                                     let btn = make_interactive_pill(
                                         classes.pill,
-                                        rect(list_w - 108.0, 11.0, 70.0, 24.0),
+                                        rect(list_w - 110.0, 11.0, 72.0, 24.0),
                                         12.0,
                                         btn_txt,
                                         b_rest,
@@ -1232,7 +1292,7 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
                                 RecentItemStatus::ClientReview => {
                                     let rev_pill = make_layer_view(
                                         classes.sublayer,
-                                        rect(list_w - 106.0, 12.0, 68.0, 22.0),
+                                        rect(list_w - 114.0, 12.0, 76.0, 22.0),
                                     );
                                     if let Some(rl) = view_layer(&rev_pill) {
                                         set_layer_corner_radius(&rl, 11.0);
@@ -1245,8 +1305,8 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
                                         (0.760, 0.420, 0.040, 1.0)
                                     });
                                     let rev_lbl = single_line_label(
-                                        rect(0.0, 3.5, 68.0, 15.0),
-                                        "客户端复核",
+                                        rect(0.0, 3.5, 76.0, 15.0),
+                                        vm.client_review_tag,
                                         &sys_font(10.2, 0.36),
                                         &amber_fg,
                                         ALIGN_CENTER,
@@ -1256,8 +1316,8 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
                                 }
                                 RecentItemStatus::DynamicOneTime => {
                                     let tag = single_line_label(
-                                        rect(list_w - 106.0, 15.0, 68.0, 16.0),
-                                        "仅单次确认",
+                                        rect(list_w - 110.0, 15.0, 72.0, 16.0),
+                                        vm.dynamic_onetime_tag,
                                         &f_sub,
                                         &fg_muted,
                                         ALIGN_RIGHT,
@@ -1280,7 +1340,7 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
                                 UiAction::DismissRecent(item.index),
                                 g,
                             );
-                            set_tooltip(&del, "忽略并移除此记录");
+                            set_tooltip(&del, vm.dismiss_recent_tooltip);
                             set_pill_opacity(&del, 0.30);
                             add_subview(&card, &del);
 
@@ -1363,7 +1423,7 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
                                 UiAction::RemoveRule(item.index),
                                 g,
                             );
-                            set_tooltip(&del, "撤销此白名单规则");
+                            set_tooltip(&del, vm.revoke_rule_tooltip);
                             set_pill_opacity(&del, 0.34);
                             add_subview(&card, &del);
 
@@ -1446,7 +1506,7 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
                                 item.remove_action,
                                 g,
                             );
-                            set_tooltip(&del, "移除此项");
+                            set_tooltip(&del, vm.remove_item_tooltip);
                             set_pill_opacity(&del, 0.34);
                             add_subview(&card, &del);
 
@@ -1492,10 +1552,15 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
             }
             add_subview(&content_wrap, &divider);
 
+            let f_add_btn = sys_font(11.0, 0.30);
+            let add_btn_w =
+                (measure_label_width(vm.add_folder_btn, &f_add_btn).ceil() + 22.0).max(90.0);
+            let add_btn_x = w - 14.0 - add_btn_w;
+
             let f_foot = sys_font(10.5, 0.12);
             let foot_hint = single_line_label(
-                rect(16.0, 12.0, w - 122.0, 15.0),
-                "拖拽顶部自由停靠 · 窗口遮挡自动避让",
+                rect(16.0, 12.0, (add_btn_x - 24.0).max(120.0), 15.0),
+                vm.footer_hint,
                 &f_foot,
                 &fg_muted,
                 ALIGN_LEFT,
@@ -1509,15 +1574,15 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
             };
             let btn_add_dir = make_interactive_pill(
                 classes.pill,
-                rect(w - 94.0, 8.0, 80.0, 24.0),
+                rect(add_btn_x, 8.0, add_btn_w, 24.0),
                 12.0,
-                "+ 授权目录",
+                vm.add_folder_btn,
                 add_rest,
                 add_hover,
                 Some((0.8, card_border)),
                 Some((0.8, card_border)),
                 &fg_primary,
-                &sys_font(11.0, 0.30),
+                &f_add_btn,
                 UiAction::AddRootDialog,
                 g,
             );
@@ -1844,7 +1909,7 @@ unsafe extern "C-unwind" fn drag_mouse_dragged(
             g.did_drag = true;
         }
         if g.did_drag {
-            let vm = g.ctrl.view_model();
+            let vm = g.ctrl.view_model_for_lang(g.last_lang);
             let (w, h) = dimensions_for_vm(&vm);
             let mut nx = (g.drag_start_origin.x + dx).round();
             let mut ny = (g.drag_start_origin.y + dy).round();
@@ -1857,7 +1922,7 @@ unsafe extern "C-unwind" fn drag_mouse_dragged(
                     h,
                     12.0,
                     8.0,
-                    gem.rect,
+                    clamp_to_screen_visible_frame(gem.rect),
                 );
                 nx = clamped_xy.0;
                 ny = clamped_xy.1;
@@ -1970,26 +2035,20 @@ unsafe extern "C-unwind" fn on_companion_tick(
             let app = shared_app();
             let cur_dark = is_dark_mode(&app);
             let theme_changed = cur_dark != g.last_dark;
+            let lang_changed = g.tick_counter % 2 == 0 && system_ui_lang() != g.last_lang;
             let data_changed = g.ctrl.poll_external_changes();
-            let need_rebuild = (theme_changed || data_changed) && g.pending_promote.is_none();
+            let need_rebuild =
+                (theme_changed || lang_changed || data_changed) && g.pending_promote.is_none();
 
-            let (mut cur_gem, mut above) = scan_onscreen_windows(g.locked_win_num);
-            if cur_gem.is_none() && g.locked_win_num > 0 {
-                let (re_gem, re_above) = scan_onscreen_windows(0);
-                if re_gem.is_some() {
-                    cur_gem = re_gem;
-                    above = re_above;
-                }
-            }
+            let (cur_gem, above) = scan_onscreen_windows();
 
             match cur_gem {
                 Some(gem) => {
-                    g.locked_win_num = gem.window_number;
                     g.last_gem = Some(gem);
                     if need_rebuild {
                         rebuild_panel_ui(panel, &mut g, TransitionKind::None);
                     }
-                    let vm = g.ctrl.view_model();
+                    let vm = g.ctrl.view_model_for_lang(g.last_lang);
                     let expected =
                         anchored_rect_for_vm(&vm, g.right_inset, g.bottom_offset, Some(gem));
 
@@ -2213,6 +2272,9 @@ fn ensure_classes() -> &'static CompanionClasses {
 }
 
 pub fn run_macos_companion(policy: PolicyConfig) -> Result<(), String> {
+    if !crate::exec::can_host_macos_gui() {
+        return Ok(());
+    }
     let _ = size;
     let Some(_lock_guard) = ProcessFileLock::try_acquire(&companion_lock_path()) else {
         return Ok(());
@@ -2229,9 +2291,22 @@ pub fn run_macos_companion(policy: PolicyConfig) -> Result<(), String> {
         let app = shared_app();
         set_accessory_activation_policy(&app);
         let dark = is_dark_mode(&app);
+        let lang = system_ui_lang();
 
-        let (initial_gem, initial_above) = scan_onscreen_windows(0);
-        let init_vm = ctrl.view_model();
+        // Prevent macOS App Nap from suspending our 0.35s window-tracking timer while the
+        // accessory NSPanel is ordered out (`NSActivityUserInitiatedAllowingIdleSystemSleep`).
+        let activity_token = unsafe {
+            let proc_info: Retained<AnyObject> = msg_send![class!(NSProcessInfo), processInfo];
+            let tok: Option<Retained<AnyObject>> = msg_send![
+                &proc_info,
+                beginActivityWithOptions: 0x00FF_FFFFu64,
+                reason: ns_string!("Track Gemini window focus and companion capsule visibility")
+            ];
+            tok.map(|t| MainObj::new(&t))
+        };
+
+        let (initial_gem, initial_above) = scan_onscreen_windows();
+        let init_vm = ctrl.view_model_for_lang(lang);
         let initial_lrect = anchored_rect_for_vm(
             &init_vm,
             saved.right_inset as f64,
@@ -2257,12 +2332,13 @@ pub fn run_macos_companion(policy: PolicyConfig) -> Result<(), String> {
             ctrl,
             panel: Some(MainObj::new(&panel)),
             anim_target: Some(MainObj::new(&target)),
+            activity_token,
             right_inset: saved.right_inset as f64,
             bottom_offset: saved.bottom_offset as f64,
-            locked_win_num: initial_gem.map(|g| g.window_number).unwrap_or(0),
             last_gem: initial_gem,
             hidden_by_tracker: !initially_visible,
             last_dark: dark,
+            last_lang: lang,
             drag_start_mouse: point(0.0, 0.0),
             drag_start_origin: point(initial_lrect.x, initial_lrect.y),
             dragging_active: false,
@@ -2285,14 +2361,17 @@ pub fn run_macos_companion(policy: PolicyConfig) -> Result<(), String> {
         }
 
         let timer: Retained<AnyObject> = unsafe {
-            msg_send![
+            let t: Retained<AnyObject> = msg_send![
                 class!(NSTimer),
                 scheduledTimerWithTimeInterval: 0.35f64,
                 target: &*target,
                 selector: sel!(onCompanionTick:),
                 userInfo: None::<&AnyObject>,
                 repeats: true
-            ]
+            ];
+            let rl: Retained<AnyObject> = msg_send![class!(NSRunLoop), currentRunLoop];
+            let _: () = msg_send![&rl, addTimer: &*t, forMode: ns_string!("kCFRunLoopCommonModes")];
+            t
         };
 
         if initially_visible {
@@ -2314,6 +2393,7 @@ pub fn run_macos_companion(policy: PolicyConfig) -> Result<(), String> {
             g.action_map.clear();
             g.capsule_tint = None;
             g.anim_target = None;
+            g.activity_token = None;
             g.panel = None;
         }
         Ok(())
@@ -2388,7 +2468,7 @@ pub fn diagnose_macos_companion(policy: &PolicyConfig) -> Vec<String> {
         let saved = load_saved_ui_state();
         let ctrl = CompanionController::new(policy.clone());
         let vm = ctrl.view_model();
-        let (gem, above) = scan_onscreen_windows(0);
+        let (gem, above) = scan_onscreen_windows();
         match gem {
             Some(g) => {
                 let expected = anchored_rect_for_vm(
@@ -2421,4 +2501,134 @@ pub fn diagnose_macos_companion(policy: &PolicyConfig) -> Vec<String> {
         }
     });
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bilingual_labels_fit_macos_prism_island_widths_without_clipping() {
+        autoreleasepool(|_| {
+            let _app = shared_app();
+            let tmp = tempfile::tempdir().unwrap();
+            let policy = PolicyConfig {
+                allowed_roots: Vec::new(),
+                allowlist_path: tmp.path().join("allowlist.json"),
+            };
+            let ctrl = CompanionController::new(policy);
+
+            let seg_w = EXPANDED_W - 28.0;
+            let tab_w = ((seg_w - 8.0) / 3.0).floor();
+            let max_tab_title_w = tab_w - 18.0 - 10.0; // badge_w >= 18.0
+
+            let f_tab = sys_font(11.0, 0.38);
+            let f_pill_btn = sys_font(11.0, 0.34);
+            let f_add_btn = sys_font(11.0, 0.30);
+            let f_sub = sys_font(10.4, 0.12);
+            let f_foot = sys_font(10.5, 0.12);
+
+            let f_title = sys_font(14.2, 0.46);
+            let f_ver = mono_font(11.0, 0.20);
+            let f_aqua = sys_font(10.2, 0.36);
+            let f_toggle = sys_font(11.2, 0.26);
+
+            for lang in [UiLang::Zh, UiLang::En] {
+                let vm = ctrl.view_model_for_lang(lang);
+
+                // Assert header bar left cluster + status badge never collide with Auto-Update toggle
+                let title_w = measure_label_width("Unbox", &f_title);
+                let ver_w = measure_label_width("v12.34.56", &f_ver); // worst-case multi-digit version
+                let toggle_lbl_w = measure_label_width(vm.auto_update_label, &f_toggle).ceil();
+                let toggle_w = toggle_lbl_w + 45.0;
+                let toggle_x = (EXPANDED_W - 49.0 - toggle_w).round();
+                for badge_txt in ["● Aqua 在线", "● Aqua Live", "● 独立会话", "● Isolated"]
+                {
+                    let aqua_x = 43.0 + title_w + 4.0 + ver_w + 6.0;
+                    let aqua_w = (measure_label_width(badge_txt, &f_aqua) + 10.0).max(66.0);
+                    assert!(
+                        aqua_x + aqua_w + 10.0 <= toggle_x,
+                        "header badge '{}' right edge ({:.1}pt) collides with '{}' toggle_x ({:.1}pt)",
+                        badge_txt,
+                        aqua_x + aqua_w,
+                        vm.auto_update_label,
+                        toggle_x
+                    );
+                }
+
+                for tab_lbl in [
+                    vm.tab_recent_title,
+                    vm.tab_rules_title,
+                    vm.tab_workspace_title,
+                ] {
+                    let w = measure_label_width(tab_lbl, &f_tab);
+                    assert!(
+                        w <= max_tab_title_w + 1.0,
+                        "tab label '{}' ({:.1}pt) exceeds {:.1}pt",
+                        tab_lbl,
+                        w,
+                        max_tab_title_w
+                    );
+                }
+
+                for pill_lbl in [
+                    vm.promote_exact_btn,
+                    vm.promote_prefix_btn,
+                    vm.promoted_done_btn,
+                ] {
+                    let w = measure_label_width(pill_lbl, &f_pill_btn);
+                    assert!(
+                        w <= 72.0,
+                        "promote pill '{}' ({:.1}pt) exceeds 72pt",
+                        pill_lbl,
+                        w
+                    );
+                }
+
+                let rev_w = measure_label_width(vm.client_review_tag, &sys_font(10.2, 0.36));
+                assert!(
+                    rev_w <= 76.0,
+                    "client review pill '{}' ({:.1}pt) exceeds 76pt",
+                    vm.client_review_tag,
+                    rev_w
+                );
+
+                let onetime_w = measure_label_width(vm.dynamic_onetime_tag, &f_sub);
+                assert!(
+                    onetime_w <= 72.0,
+                    "one-time tag '{}' ({:.1}pt) exceeds 72pt",
+                    vm.dynamic_onetime_tag,
+                    onetime_w
+                );
+
+                let add_w = measure_label_width(vm.add_folder_btn, &f_add_btn);
+                let add_btn_w = (add_w.ceil() + 22.0).max(90.0);
+                let add_btn_x = EXPANDED_W - 14.0 - add_btn_w;
+
+                for subline in [
+                    vm.empty_recent_subline,
+                    vm.empty_rules_subline,
+                    vm.empty_workspace_subline,
+                ] {
+                    let w = measure_label_width(subline, &f_sub);
+                    assert!(
+                        w <= (seg_w - 24.0),
+                        "empty subline '{}' ({:.1}pt) exceeds {:.1}pt",
+                        subline,
+                        w,
+                        seg_w - 24.0
+                    );
+                }
+
+                let foot_w = measure_label_width(vm.footer_hint, &f_foot);
+                assert!(
+                    foot_w <= (add_btn_x - 24.0),
+                    "footer hint '{}' ({:.1}pt) exceeds {:.1}pt",
+                    vm.footer_hint,
+                    foot_w,
+                    add_btn_x - 24.0
+                );
+            }
+        });
+    }
 }

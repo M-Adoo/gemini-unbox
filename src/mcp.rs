@@ -12,6 +12,7 @@ use crate::fs_store::{constant_time_eq, csprng_token_hex, now_unix_secs, update_
 use crate::history::{
     clear_recent_on_fast_pass, lookup_prior_allow_count, record_manual_execution,
 };
+use crate::i18n::{UiLang, system_ui_lang};
 use crate::installer::cleanup_default_install_dir;
 use crate::paths::shorten_home_path;
 use crate::policy::{
@@ -545,6 +546,33 @@ fn extract_exec_args(args: Option<&Value>) -> Result<ParsedExecArgs, String> {
     })
 }
 
+fn build_progressive_question(
+    lang: UiLang,
+    short_cwd: &str,
+    cmd_preview: &str,
+    scope_disp: &str,
+    cnt: u32,
+) -> Value {
+    match lang {
+        UiLang::Zh => json!({
+            "question": format!("允许在 {} 中执行 `{}` 吗？", short_cwd, cmd_preview),
+            "options": [
+                "允许本次",
+                format!("始终允许 `{}`（已允许 {} 次）", scope_disp, cnt),
+                "取消",
+            ],
+        }),
+        UiLang::En => json!({
+            "question": format!("Allow running `{}` in {}?", cmd_preview, short_cwd),
+            "options": [
+                "Allow once",
+                format!("Always allow `{}` (approved {}x)", scope_disp, cnt),
+                "Cancel",
+            ],
+        }),
+    }
+}
+
 fn build_confirmation_required_payload(
     policy: &PolicyConfig,
     argv: &[String],
@@ -592,7 +620,13 @@ fn build_confirmation_required_payload(
             let token = mint_progressive_ticket(policy, argv, cwd);
             let cmd_preview = argv.join(" ");
             let short_cwd = shorten_home_path(&cwd_str);
-            let question_text = format!("允许在 {} 中执行 `{}` 吗？", short_cwd, cmd_preview);
+            let ask_q = build_progressive_question(
+                system_ui_lang(),
+                &short_cwd,
+                &cmd_preview,
+                &scope_disp,
+                cnt,
+            );
 
             let mut once_args = clean_exec_args.clone();
             once_args.insert("approval_token".to_string(), json!(token));
@@ -611,22 +645,12 @@ fn build_confirmation_required_payload(
             m.insert(
                 "message".to_string(),
                 json!(
-                    "Repeated command with prior Allow history: Call your built-in `ask_question` tool right now using the EXACT `question` and `options` in `ask_question` below (do NOT call `host_exec`, which would prompt twice!). Wait for the user's answer: if '允许本次', call `host_run` (`destructiveHint: false`) with `allow_once_arguments`; if '始终允许 ...', call `host_run` (`destructiveHint: false`) with `always_allow_arguments`; if '取消', do not execute."
+                    "Repeated command with prior Allow history: Call your built-in `ask_question` tool right now using the EXACT `question` and `options` in `ask_question` below (do NOT call `host_exec`, which would prompt twice!). Wait for the user's answer: if option 1 ('Allow once' / '允许本次'), call `host_run` (`destructiveHint: false`) with `allow_once_arguments`; if option 2 ('Always allow ...' / '始终允许 ...'), call `host_run` (`destructiveHint: false`) with `always_allow_arguments`; if option 3 ('Cancel' / '取消'), do not execute."
                 ),
             );
             m.insert("cwd_authorized".to_string(), json!(cwd_authorized));
             m.insert("prior_allow_count".to_string(), json!(cnt));
-            m.insert(
-                "ask_question".to_string(),
-                json!({
-                    "question": question_text,
-                    "options": [
-                        "允许本次",
-                        format!("始终允许 `{}`（已 Allow {} 次）", scope_disp, cnt),
-                        "取消",
-                    ],
-                }),
-            );
+            m.insert("ask_question".to_string(), ask_q);
             m.insert("allow_once_tool".to_string(), json!("host_run"));
             m.insert("allow_once_arguments".to_string(), Value::Object(once_args));
             m.insert("always_allow_tool".to_string(), json!("host_run"));
@@ -983,7 +1007,44 @@ mod tests {
 
         let opts2 = p_req2["ask_question"]["options"].as_array().unwrap();
         assert_eq!(opts2.len(), 3);
-        assert!(opts2[1].as_str().unwrap().contains("（已 Allow 1 次）"));
+        let opt2_text = opts2[1].as_str().unwrap();
+        assert!(opt2_text.contains("（已允许 1 次）") || opt2_text.contains("(approved 1x)"));
+
+        let q_zh = build_progressive_question(
+            UiLang::Zh,
+            "~/repo",
+            "rustc --version",
+            "rustc --version",
+            1,
+        );
+        assert_eq!(q_zh["options"][0], json!("允许本次"));
+        assert!(
+            q_zh["options"][1]
+                .as_str()
+                .unwrap()
+                .contains("（已允许 1 次）")
+        );
+        assert_eq!(q_zh["options"][2], json!("取消"));
+
+        let q_en = build_progressive_question(
+            UiLang::En,
+            "~/repo",
+            "rustc --version",
+            "rustc --version",
+            1,
+        );
+        assert_eq!(
+            q_en["question"],
+            json!("Allow running `rustc --version` in ~/repo?")
+        );
+        assert_eq!(q_en["options"][0], json!("Allow once"));
+        assert!(
+            q_en["options"][1]
+                .as_str()
+                .unwrap()
+                .contains("(approved 1x)")
+        );
+        assert_eq!(q_en["options"][2], json!("Cancel"));
 
         let once_args = p_req2.get("allow_once_arguments").unwrap().to_string();
         let (p_ex2, err_ex2) = call_tool_json(&policy_proc2, "host_run", &once_args);
