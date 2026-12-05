@@ -4,6 +4,7 @@
 //! Features:
 //! - **Obsidian HUD Glass Material**: `NSVisualEffectView` live behind-window blur + specular top rim.
 //! - **Crisp Breathing Prism Capsule**: Glowing blue-violet `◆` gem with real-time command pulse ring,
+//!   Dynamic Island horizontal stretch prompt (`📁 <repo> [+ 信任] [×]`) on untrusted workspaces,
 //!   AppKit `fittingSize`-measured `Unbox` wordmark (never truncated), actionable `⚡ N` pending
 //!   promotion pill (hidden when 0), Aqua Keychain live dot, and coral-orange `vX.Y.Z ↑` update pill.
 //! - **120Hz QuartzCore GPU Spring Transitions**: Single-frame `NSPanel` placement + out-of-process
@@ -26,9 +27,9 @@ use crate::fs_store::{ProcessFileLock, is_gemini_unbox_process, write_private_by
 use crate::i18n::{UiLang, system_ui_lang};
 use crate::policy::PolicyConfig;
 use crate::ui::companion::{
-    CompanionController, CompanionViewModel, DrawerTab, RecentItemStatus, UPDATE_CHECK_TICK_STRIDE,
-    UiAction, WorkspaceItemKind, companion_lock_path, companion_pid_path, companion_stop_path,
-    load_saved_ui_state, save_anchor_offsets,
+    CompanionController, CompanionViewModel, DrawerTab, PendingRootCardVm, RecentItemStatus,
+    UPDATE_CHECK_TICK_STRIDE, UiAction, WorkspaceItemKind, companion_lock_path, companion_pid_path,
+    companion_stop_path, load_saved_ui_state, save_anchor_offsets,
 };
 use crate::ui::geometry::{
     LogicalRect, OriginYAxis, PanelMode, clamp_drag_and_compute_offsets, compute_anchored_rect,
@@ -88,19 +89,53 @@ struct CollapsedMetrics {
     brand_w: f64,
     pending_pill_w: f64,
     update_pill_w: f64,
+    root_folder_w: f64,
+    root_trust_btn_w: f64,
     total_w: f64,
 }
 
 impl CollapsedMetrics {
-    fn measure(vm: &CompanionViewModel) -> Self {
+    fn measure(vm: &CompanionViewModel, approving_root: bool) -> Self {
         if vm.active_cmd_label.is_some() {
             return Self {
                 brand_w: 0.0,
                 pending_pill_w: 0.0,
                 update_pill_w: 0.0,
+                root_folder_w: 0.0,
+                root_trust_btn_w: 0.0,
                 total_w: 212.0,
             };
         }
+
+        if let Some(ref root_p) = vm.collapsed_root_prompt {
+            let f_folder = mono_font(11.6, 0.28);
+            let root_folder_w =
+                measure_label_width(&root_p.folder_label, &f_folder).clamp(36.0, 140.0);
+            let f_btn = sys_font(11.0, 0.38);
+            let btn_txt = if approving_root {
+                root_p.trusted_done_btn
+            } else {
+                root_p.trust_btn
+            };
+            let root_trust_btn_w = (measure_label_width(btn_txt, &f_btn).ceil() + 16.0).max(54.0);
+
+            // Layout: [8] [20 gem] [6] [16 folder_ic] [4] [folder_w] [8] [trust_btn_w] ([4] [22 ×] [8] | [9])
+            let mut cursor = 8.0 + 20.0 + 6.0 + 16.0 + 4.0 + root_folder_w + 8.0 + root_trust_btn_w;
+            if approving_root {
+                cursor += 9.0;
+            } else {
+                cursor += 4.0 + 22.0 + 8.0;
+            }
+            return Self {
+                brand_w: 0.0,
+                pending_pill_w: 0.0,
+                update_pill_w: 0.0,
+                root_folder_w,
+                root_trust_btn_w,
+                total_w: cursor.ceil(),
+            };
+        }
+
         let f_brand = sys_font(13.0, 0.44);
         let brand_w = measure_label_width("Unbox", &f_brand);
 
@@ -135,6 +170,8 @@ impl CollapsedMetrics {
             brand_w,
             pending_pill_w,
             update_pill_w,
+            root_folder_w: 0.0,
+            root_trust_btn_w: 0.0,
             total_w,
         }
     }
@@ -151,6 +188,7 @@ struct MacCompanionGlobal {
     hidden_by_tracker: bool,
     last_dark: bool,
     last_lang: UiLang,
+    last_collapsed_w: f64,
     drag_start_mouse: NSPoint,
     drag_start_origin: NSPoint,
     dragging_active: bool,
@@ -162,8 +200,10 @@ struct MacCompanionGlobal {
     capsule_tint: Option<MainObj>,
     anim_timer: Option<MainObj>,
     pending_promote: Option<PendingPromote>,
+    pending_root_approve_ticks: u8,
     animate_toggle_delta: Option<f64>,
     celebrate_rules_badge: bool,
+    celebrate_workspace_badge: bool,
 }
 
 struct CompanionClasses {
@@ -193,9 +233,12 @@ fn tab_index(tab: DrawerTab) -> i32 {
     }
 }
 
-fn dimensions_for_vm(vm: &CompanionViewModel) -> (f64, f64) {
+fn dimensions_for_vm(vm: &CompanionViewModel, approving_root: bool) -> (f64, f64) {
     match vm.mode {
-        PanelMode::Collapsed => (CollapsedMetrics::measure(vm).total_w, CAPSULE_H),
+        PanelMode::Collapsed => (
+            CollapsedMetrics::measure(vm, approving_root).total_w,
+            CAPSULE_H,
+        ),
         PanelMode::Expanded => (
             EXPANDED_W,
             if vm.update_banner.is_some() {
@@ -249,11 +292,12 @@ fn clamp_to_screen_visible_frame(gem_rect: LogicalRect) -> LogicalRect {
 
 fn anchored_rect_for_vm(
     vm: &CompanionViewModel,
+    approving_root: bool,
     right_inset: f64,
     bottom_offset: f64,
     gem: Option<HostWindowInfo>,
 ) -> LogicalRect {
-    let (w, h) = dimensions_for_vm(vm);
+    let (w, h) = dimensions_for_vm(vm, approving_root);
     let saved = load_saved_ui_state();
     let fallback = (
         saved.window_x.unwrap_or(960) as f64,
@@ -293,6 +337,7 @@ fn ensure_promote_timer_running(g: &mut MacCompanionGlobal) {
 
 fn stop_promote_timer_if_idle(g: &mut MacCompanionGlobal) {
     if g.pending_promote.is_none()
+        && g.pending_root_approve_ticks == 0
         && let Some(timer) = g.anim_timer.take()
     {
         unsafe {
@@ -665,6 +710,156 @@ fn make_drawer_tab(
     btn
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_pending_root_card(
+    classes: &CompanionClasses,
+    pr_card: &PendingRootCardVm,
+    y: f64,
+    list_w: f64,
+    row_h: f64,
+    dark: bool,
+    approving_root: bool,
+    fg_primary: &AnyObject,
+    fg_muted: &AnyObject,
+    emerald_fg: &AnyObject,
+    blue_text_fg: &AnyObject,
+    f_cmd: &AnyObject,
+    f_sub: &AnyObject,
+    f_pill_btn: &AnyObject,
+    f_del: &AnyObject,
+    g: &mut MacCompanionGlobal,
+) -> Retained<AnyObject> {
+    let (p_rest, p_hover, p_border) = if dark {
+        (
+            (0.110, 0.250, 0.480, 0.24),
+            (0.130, 0.290, 0.540, 0.34),
+            (0.320, 0.680, 1.0, 0.42),
+        )
+    } else {
+        (
+            (0.925, 0.965, 1.0, 0.88),
+            (0.955, 0.980, 1.0, 0.98),
+            (0.145, 0.440, 0.920, 0.34),
+        )
+    };
+
+    let card = make_layer_view(classes.row_card, rect(0.0, y, list_w, row_h));
+    attach_hover_tracking(&card);
+    set_tooltip(&card, &pr_card.tooltip);
+    if let Some(cl) = view_layer(&card) {
+        set_layer_corner_radius(&cl, 11.0);
+        set_layer_bg(&cl, p_rest);
+        set_layer_border(&cl, 1.0, p_border);
+    }
+
+    let sky_col = srgb(if dark {
+        (0.280, 0.740, 1.0, 1.0)
+    } else {
+        (0.090, 0.440, 0.900, 1.0)
+    });
+    let ic = make_symbol_or_label(
+        rect(11.0, 14.0, 18.0, 18.0),
+        "folder.fill.badge.plus",
+        "📁",
+        12.5,
+        0.34,
+        &sky_col,
+    );
+    add_subview(&card, &ic);
+
+    let title_lbl = make_label(
+        rect(35.0, 23.0, list_w - 150.0, 17.0),
+        &pr_card.title,
+        f_cmd,
+        fg_primary,
+        ALIGN_LEFT,
+        true,
+        LINE_BREAK_TRUNCATE_MIDDLE,
+    );
+    let sub_lbl = make_label(
+        rect(35.0, 6.0, list_w - 150.0, 15.0),
+        pr_card.subtitle,
+        f_sub,
+        fg_muted,
+        ALIGN_LEFT,
+        true,
+        LINE_BREAK_TRUNCATE_TAIL,
+    );
+    add_subview(&card, &title_lbl);
+    add_subview(&card, &sub_lbl);
+
+    let (btn_txt, b_rest, b_hover, b_bdr, txt_col) = if approving_root {
+        (
+            pr_card.trusted_done_btn,
+            (0.063, 0.725, 0.506, 0.24),
+            (0.063, 0.725, 0.506, 0.32),
+            Some((1.0, (0.204, 0.827, 0.600, 0.55))),
+            emerald_fg,
+        )
+    } else if dark {
+        (
+            pr_card.trust_btn,
+            (0.180, 0.460, 0.980, 0.28),
+            (0.180, 0.480, 0.980, 0.90),
+            Some((1.0, (0.420, 0.700, 1.0, 0.52))),
+            blue_text_fg,
+        )
+    } else {
+        (
+            pr_card.trust_btn,
+            (0.145, 0.388, 0.922, 0.14),
+            (0.145, 0.388, 0.922, 0.26),
+            Some((1.0, (0.145, 0.388, 0.922, 0.36))),
+            blue_text_fg,
+        )
+    };
+    let btn_trust = make_interactive_pill(
+        classes.pill,
+        rect(list_w - 110.0, 11.0, 72.0, 24.0),
+        12.0,
+        btn_txt,
+        b_rest,
+        b_hover,
+        b_bdr,
+        b_bdr,
+        txt_col,
+        f_pill_btn,
+        UiAction::ApprovePendingRoot,
+        g,
+    );
+    add_subview(&card, &btn_trust);
+
+    let del = make_interactive_pill(
+        classes.pill,
+        rect(list_w - 32.0, 11.0, 22.0, 24.0),
+        8.0,
+        "×",
+        (0.94, 0.27, 0.27, 0.0),
+        (0.94, 0.27, 0.27, 0.22),
+        None,
+        Some((0.8, (0.96, 0.38, 0.38, 0.40))),
+        fg_muted,
+        f_del,
+        UiAction::DismissPendingRoot,
+        g,
+    );
+    set_tooltip(&del, pr_card.dismiss_tooltip);
+    set_pill_opacity(&del, 0.34);
+    add_subview(&card, &del);
+
+    let card_addr = Retained::as_ptr(&card) as usize;
+    g.hover_map.push(HoverStyle {
+        view_addr: card_addr,
+        view: MainObj::new(&card),
+        rest_bg: p_rest,
+        hover_bg: p_hover,
+        rest_border: Some((1.0, p_border)),
+        hover_border: Some((1.0, p_border)),
+        linked_reveal: Some(MainObj::new(&del)),
+    });
+    card
+}
+
 fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: TransitionKind) {
     let app = shared_app();
     let dark = is_dark_mode(&app);
@@ -680,10 +875,23 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
     let toggle_dx = g.animate_toggle_delta.take();
     let celebrate_rules = g.celebrate_rules_badge;
     g.celebrate_rules_badge = false;
+    let celebrate_workspace = g.celebrate_workspace_badge;
+    g.celebrate_workspace_badge = false;
+    let approving_root = g.pending_root_approve_ticks > 0;
 
     let vm = g.ctrl.view_model_for_lang(lang);
-    let target_lrect = anchored_rect_for_vm(&vm, g.right_inset, g.bottom_offset, g.last_gem);
+    let target_lrect = anchored_rect_for_vm(
+        &vm,
+        approving_root,
+        g.right_inset,
+        g.bottom_offset,
+        g.last_gem,
+    );
     let (w, h) = (target_lrect.w, target_lrect.h);
+    let prev_collapsed_w = g.last_collapsed_w;
+    if vm.mode == PanelMode::Collapsed {
+        g.last_collapsed_w = w;
+    }
     let radius = if vm.mode == PanelMode::Collapsed {
         CAPSULE_H * 0.5
     } else {
@@ -732,13 +940,18 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
             set_tooltip(&surf, &vm.collapsed_hover_tooltip);
 
             let is_busy = vm.active_cmd_label.is_some();
+            let gem_palette = if approving_root {
+                PrismPalette::Success
+            } else {
+                PrismPalette::Brand
+            };
             let gem = make_prism_badge(
                 rect(8.0, 7.0, 20.0, 20.0),
                 6.5,
-                "◆",
+                if approving_root { "✓" } else { "◆" },
                 11.0,
                 is_busy,
-                PrismPalette::Brand,
+                gem_palette,
             );
             add_subview(&surf, &gem);
 
@@ -759,8 +972,105 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
                     set_layer_bg(&dl, (0.235, 0.650, 1.0, 1.0));
                 }
                 add_subview(&surf, &run_dot);
+                add_subview(&content_wrap, &surf);
+            } else if let Some(ref root_p) = vm.collapsed_root_prompt {
+                let metrics = CollapsedMetrics::measure(&vm, approving_root);
+                let sky_col = srgb(if dark {
+                    (0.280, 0.740, 1.0, 1.0)
+                } else {
+                    (0.090, 0.440, 0.900, 1.0)
+                });
+                let folder_ic = make_symbol_or_label(
+                    rect(34.0, 8.5, 16.0, 17.0),
+                    "folder.fill.badge.plus",
+                    "📁",
+                    11.8,
+                    0.34,
+                    &sky_col,
+                );
+                add_subview(&surf, &folder_ic);
+
+                let f_folder = mono_font(11.6, 0.28);
+                let folder_lbl = single_line_label(
+                    rect(54.0, 8.0, metrics.root_folder_w, 18.0),
+                    &root_p.folder_label,
+                    &f_folder,
+                    &fg_primary,
+                    ALIGN_LEFT,
+                );
+                add_subview(&surf, &folder_lbl);
+                add_subview(&content_wrap, &surf);
+
+                // Interactive `+ 信任` / `+ Trust` and `×` pills sit above `surf` for 1-click focus-safe action
+                let btn_x = 62.0 + metrics.root_folder_w;
+                let f_btn = sys_font(11.0, 0.38);
+                let (btn_txt, b_rest, b_hover, b_bdr, txt_col) = if approving_root {
+                    (
+                        root_p.trusted_done_btn,
+                        (0.063, 0.725, 0.506, 0.26),
+                        (0.063, 0.725, 0.506, 0.34),
+                        Some((1.0, (0.204, 0.827, 0.600, 0.58))),
+                        &emerald_fg,
+                    )
+                } else if dark {
+                    (
+                        root_p.trust_btn,
+                        (0.180, 0.460, 0.980, 0.30),
+                        (0.180, 0.480, 0.980, 0.90),
+                        Some((1.0, (0.450, 0.720, 1.0, 0.54))),
+                        &blue_text_fg,
+                    )
+                } else {
+                    (
+                        root_p.trust_btn,
+                        (0.145, 0.388, 0.922, 0.14),
+                        (0.145, 0.388, 0.922, 0.26),
+                        Some((1.0, (0.145, 0.388, 0.922, 0.36))),
+                        &blue_text_fg,
+                    )
+                };
+                let btn_trust = make_interactive_pill(
+                    classes.pill,
+                    rect(btn_x, 6.0, metrics.root_trust_btn_w, 22.0),
+                    11.0,
+                    btn_txt,
+                    b_rest,
+                    b_hover,
+                    b_bdr,
+                    b_bdr,
+                    txt_col,
+                    &f_btn,
+                    UiAction::ApprovePendingRoot,
+                    g,
+                );
+                add_subview(&content_wrap, &btn_trust);
+
+                if !approving_root {
+                    let dis_x = btn_x + metrics.root_trust_btn_w + 4.0;
+                    let (d_rest, d_hover) = if dark {
+                        ((1.0, 1.0, 1.0, 0.07), (0.94, 0.27, 0.27, 0.26))
+                    } else {
+                        ((0.06, 0.10, 0.18, 0.06), (0.94, 0.27, 0.27, 0.18))
+                    };
+                    let btn_dis = make_interactive_pill(
+                        classes.pill,
+                        rect(dis_x, 6.0, 22.0, 22.0),
+                        11.0,
+                        "×",
+                        d_rest,
+                        d_hover,
+                        None,
+                        Some((0.8, (0.96, 0.38, 0.38, 0.42))),
+                        &fg_muted,
+                        &sys_font(12.5, 0.28),
+                        UiAction::DismissPendingRoot,
+                        g,
+                    );
+                    set_tooltip(&btn_dis, root_p.dismiss_tooltip);
+                    add_subview(&content_wrap, &btn_dis);
+                }
             } else {
-                let metrics = CollapsedMetrics::measure(&vm);
+                let metrics = CollapsedMetrics::measure(&vm, false);
                 let f_brand = sys_font(13.0, 0.44);
                 let brand_lbl = single_line_label(
                     rect(35.0, 8.0, metrics.brand_w, 18.0),
@@ -845,9 +1155,8 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
                     add_subview(&upg_pill, &u_lbl);
                     add_subview(&surf, &upg_pill);
                 }
+                add_subview(&content_wrap, &surf);
             }
-
-            add_subview(&content_wrap, &surf);
         }
         PanelMode::Expanded => {
             g.drag_click_expand = false;
@@ -1084,7 +1393,7 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
                 vm.tab_workspace_title,
                 vm.workspace_total,
                 vm.active_tab == DrawerTab::Workspace,
-                false,
+                celebrate_workspace,
                 dark,
                 DrawerTab::Workspace,
                 g,
@@ -1112,10 +1421,14 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
 
             let row_h = 46.0;
             let row_gap = 6.0;
+            let pinned_root_n = usize::from(
+                vm.pending_root_card.is_some()
+                    && matches!(vm.active_tab, DrawerTab::Recent | DrawerTab::Workspace),
+            );
             let item_count = match vm.active_tab {
-                DrawerTab::Recent => vm.drawer_recent.len(),
+                DrawerTab::Recent => vm.drawer_recent.len() + pinned_root_n,
                 DrawerTab::Rules => vm.drawer_rules.len(),
-                DrawerTab::Workspace => vm.drawer_workspace.len(),
+                DrawerTab::Workspace => vm.drawer_workspace.len() + pinned_root_n,
             };
             let doc_h = if item_count == 0 {
                 scroll_h
@@ -1202,8 +1515,29 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
             } else {
                 match vm.active_tab {
                     DrawerTab::Recent => {
+                        if let Some(ref pr_card) = vm.pending_root_card {
+                            let top_card = build_pending_root_card(
+                                classes,
+                                pr_card,
+                                2.0,
+                                list_w,
+                                row_h,
+                                dark,
+                                approving_root,
+                                &fg_primary,
+                                &fg_muted,
+                                &emerald_fg,
+                                &blue_text_fg,
+                                &f_cmd,
+                                &f_sub,
+                                &f_pill_btn,
+                                &f_del,
+                                g,
+                            );
+                            add_subview(&doc_view, &top_card);
+                        }
                         for (pos, item) in vm.drawer_recent.iter().enumerate() {
-                            let y = 2.0 + (pos as f64) * (row_h + row_gap);
+                            let y = 2.0 + ((pos + pinned_root_n) as f64) * (row_h + row_gap);
                             let card =
                                 make_layer_view(classes.row_card, rect(0.0, y, list_w, row_h));
                             attach_hover_tracking(&card);
@@ -1441,8 +1775,29 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
                         }
                     }
                     DrawerTab::Workspace => {
+                        if let Some(ref pr_card) = vm.pending_root_card {
+                            let top_card = build_pending_root_card(
+                                classes,
+                                pr_card,
+                                2.0,
+                                list_w,
+                                row_h,
+                                dark,
+                                approving_root,
+                                &fg_primary,
+                                &fg_muted,
+                                &emerald_fg,
+                                &blue_text_fg,
+                                &f_cmd,
+                                &f_sub,
+                                &f_pill_btn,
+                                &f_del,
+                                g,
+                            );
+                            add_subview(&doc_view, &top_card);
+                        }
                         for (pos, item) in vm.drawer_workspace.iter().enumerate() {
-                            let y = 2.0 + (pos as f64) * (row_h + row_gap);
+                            let y = 2.0 + ((pos + pinned_root_n) as f64) * (row_h + row_gap);
                             let card =
                                 make_layer_view(classes.row_card, rect(0.0, y, list_w, row_h));
                             attach_hover_tracking(&card);
@@ -1610,7 +1965,16 @@ fn rebuild_panel_ui(panel: &AnyObject, g: &mut MacCompanionGlobal, transition: T
                 animate_island_spring_transition(&gl, w, h, 0.88, 0.45, 500.0, 42.0, 0.22);
             }
         }
-        TransitionKind::None | TransitionKind::SwitchTabSlide(_) => {}
+        TransitionKind::None => {
+            if vm.mode == PanelMode::Collapsed
+                && prev_collapsed_w > 0.0
+                && (w - prev_collapsed_w).abs() > 14.0
+                && let Some(gl) = view_layer(&glass_root)
+            {
+                animate_island_spring_transition(&gl, w, h, 0.88, 0.72, 460.0, 36.0, 0.24);
+            }
+        }
+        TransitionKind::SwitchTabSlide(_) => {}
     }
 }
 
@@ -1802,6 +2166,10 @@ unsafe extern "C-unwind" fn pill_mouse_up(this: *const AnyObject, _cmd: Sel, ev:
                 .ctrl
                 .handle_action(UiAction::PromoteRecent(pending.recent_idx), None);
         }
+        if g.pending_root_approve_ticks > 0 {
+            g.pending_root_approve_ticks = 0;
+            let _ = g.ctrl.handle_action(UiAction::ApprovePendingRoot, None);
+        }
         let act = g
             .action_map
             .iter()
@@ -1826,6 +2194,11 @@ unsafe extern "C-unwind" fn pill_mouse_up(this: *const AnyObject, _cmd: Sel, ev:
     let panel = panel_obj.as_ref();
     if let Ok(mut g) = lock.lock() {
         match act {
+            UiAction::ApprovePendingRoot => {
+                g.pending_root_approve_ticks = 11;
+                ensure_promote_timer_running(&mut g);
+                autoreleasepool(|_| rebuild_panel_ui(panel, &mut g, TransitionKind::None));
+            }
             UiAction::PromoteRecent(idx) => {
                 g.pending_promote = Some(PendingPromote {
                     recent_idx: idx,
@@ -1910,7 +2283,7 @@ unsafe extern "C-unwind" fn drag_mouse_dragged(
         }
         if g.did_drag {
             let vm = g.ctrl.view_model_for_lang(g.last_lang);
-            let (w, h) = dimensions_for_vm(&vm);
+            let (w, h) = dimensions_for_vm(&vm, g.pending_root_approve_ticks > 0);
             let mut nx = (g.drag_start_origin.x + dx).round();
             let mut ny = (g.drag_start_origin.y + dy).round();
             if let Some(gem) = g.last_gem {
@@ -1991,6 +2364,18 @@ unsafe extern "C-unwind" fn on_anim_frame(
             }
         }
 
+        if g.pending_root_approve_ticks > 0 {
+            if g.pending_root_approve_ticks <= 1 {
+                g.pending_root_approve_ticks = 0;
+                if g.ctrl.handle_action(UiAction::ApprovePendingRoot, None) {
+                    g.celebrate_workspace_badge = true;
+                    rebuild_panel_ui(panel_obj.as_ref(), &mut g, TransitionKind::None);
+                }
+            } else {
+                g.pending_root_approve_ticks -= 1;
+            }
+        }
+
         stop_promote_timer_if_idle(&mut g);
     });
 }
@@ -2037,8 +2422,9 @@ unsafe extern "C-unwind" fn on_companion_tick(
             let theme_changed = cur_dark != g.last_dark;
             let lang_changed = g.tick_counter % 2 == 0 && system_ui_lang() != g.last_lang;
             let data_changed = g.ctrl.poll_external_changes();
-            let need_rebuild =
-                (theme_changed || lang_changed || data_changed) && g.pending_promote.is_none();
+            let need_rebuild = (theme_changed || lang_changed || data_changed)
+                && g.pending_promote.is_none()
+                && g.pending_root_approve_ticks == 0;
 
             let (cur_gem, above) = scan_onscreen_windows();
 
@@ -2049,8 +2435,13 @@ unsafe extern "C-unwind" fn on_companion_tick(
                         rebuild_panel_ui(panel, &mut g, TransitionKind::None);
                     }
                     let vm = g.ctrl.view_model_for_lang(g.last_lang);
-                    let expected =
-                        anchored_rect_for_vm(&vm, g.right_inset, g.bottom_offset, Some(gem));
+                    let expected = anchored_rect_for_vm(
+                        &vm,
+                        g.pending_root_approve_ticks > 0,
+                        g.right_inset,
+                        g.bottom_offset,
+                        Some(gem),
+                    );
 
                     let cur_frame: NSRect = unsafe { msg_send![panel, frame] };
                     if (cur_frame.origin.x - expected.x).abs() > 1.0
@@ -2309,6 +2700,7 @@ pub fn run_macos_companion(policy: PolicyConfig) -> Result<(), String> {
         let init_vm = ctrl.view_model_for_lang(lang);
         let initial_lrect = anchored_rect_for_vm(
             &init_vm,
+            false,
             saved.right_inset as f64,
             saved.bottom_offset as f64,
             initial_gem,
@@ -2339,6 +2731,7 @@ pub fn run_macos_companion(policy: PolicyConfig) -> Result<(), String> {
             hidden_by_tracker: !initially_visible,
             last_dark: dark,
             last_lang: lang,
+            last_collapsed_w: initial_lrect.w,
             drag_start_mouse: point(0.0, 0.0),
             drag_start_origin: point(initial_lrect.x, initial_lrect.y),
             dragging_active: false,
@@ -2350,8 +2743,10 @@ pub fn run_macos_companion(policy: PolicyConfig) -> Result<(), String> {
             capsule_tint: None,
             anim_timer: None,
             pending_promote: None,
+            pending_root_approve_ticks: 0,
             animate_toggle_delta: None,
             celebrate_rules_badge: false,
+            celebrate_workspace_badge: false,
         };
         let _ = STATE.set(Mutex::new(global));
         if let Some(lock) = STATE.get()
@@ -2473,6 +2868,7 @@ pub fn diagnose_macos_companion(policy: &PolicyConfig) -> Vec<String> {
             Some(g) => {
                 let expected = anchored_rect_for_vm(
                     &vm,
+                    false,
                     saved.right_inset as f64,
                     saved.bottom_offset as f64,
                     Some(g),
@@ -2506,16 +2902,25 @@ pub fn diagnose_macos_companion(policy: &PolicyConfig) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::history::note_untrusted_workspace;
+    use crate::paths::canonicalize_clean;
 
     #[test]
     fn bilingual_labels_fit_macos_prism_island_widths_without_clipping() {
         autoreleasepool(|_| {
             let _app = shared_app();
             let tmp = tempfile::tempdir().unwrap();
+            let long_repo = tmp
+                .path()
+                .join("very-long-enterprise-monorepo-workspace-name");
+            fs::create_dir_all(&long_repo).unwrap();
+            let long_repo = canonicalize_clean(&long_repo).unwrap();
+
             let policy = PolicyConfig {
                 allowed_roots: Vec::new(),
                 allowlist_path: tmp.path().join("allowlist.json"),
             };
+            assert!(note_untrusted_workspace(&policy, &long_repo).is_some());
             let ctrl = CompanionController::new(policy);
 
             let seg_w = EXPANDED_W - 28.0;
@@ -2535,6 +2940,42 @@ mod tests {
 
             for lang in [UiLang::Zh, UiLang::En] {
                 let vm = ctrl.view_model_for_lang(lang);
+
+                // Assert stretched Dynamic Island root prompt fits comfortably inside min Gemini width (320pt)
+                let m_idle = CollapsedMetrics::measure(&vm, false);
+                let m_done = CollapsedMetrics::measure(&vm, true);
+                assert!(
+                    m_idle.total_w <= 304.0,
+                    "stretched collapsed capsule ({:.1}pt) exceeds 304pt budget",
+                    m_idle.total_w
+                );
+                assert!(
+                    m_done.total_w <= 304.0,
+                    "celebrating collapsed capsule ({:.1}pt) exceeds 304pt budget",
+                    m_done.total_w
+                );
+
+                let pr_card = vm
+                    .pending_root_card
+                    .as_ref()
+                    .expect("pending_root_card should exist");
+                for root_pill in [pr_card.trust_btn, pr_card.trusted_done_btn] {
+                    let rw = measure_label_width(root_pill, &f_pill_btn);
+                    assert!(
+                        rw <= 72.0,
+                        "pending root pill '{}' ({:.1}pt) exceeds 72pt",
+                        root_pill,
+                        rw
+                    );
+                }
+                let root_sub_w = measure_label_width(pr_card.subtitle, &f_sub);
+                assert!(
+                    root_sub_w <= (seg_w - 150.0),
+                    "pending root subtitle '{}' ({:.1}pt) exceeds {:.1}pt",
+                    pr_card.subtitle,
+                    root_sub_w,
+                    seg_w - 150.0
+                );
 
                 // Assert header bar left cluster + status badge never collide with Auto-Update toggle
                 let title_w = measure_label_width("Unbox", &f_title);

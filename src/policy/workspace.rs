@@ -156,6 +156,30 @@ pub fn is_path_inside_roots(target: &Path, roots: &[PathBuf]) -> bool {
     false
 }
 
+/// Suggest the natural project root for an observed working directory `cwd`:
+/// walks upward to the nearest `.git` repository or worktree root while remaining strictly
+/// inside `validate_safe_workspace_dir` boundaries (never climbing into `$HOME`, `/`, `/tmp`,
+/// or protected credential/system paths), falling back to canonical `cwd` when non-Git.
+pub fn suggest_workspace_root(cwd: &Path) -> PathBuf {
+    let start = canonicalize_clean(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    if validate_safe_workspace_dir(&start).is_err() {
+        return start;
+    }
+
+    let mut cur: Option<&Path> = Some(start.as_path());
+    while let Some(dir) = cur {
+        if validate_safe_workspace_dir(dir).is_err() {
+            break;
+        }
+        let git_marker = dir.join(".git");
+        if git_marker.is_dir() || git_marker.is_file() {
+            return dir.to_path_buf();
+        }
+        cur = dir.parent();
+    }
+    start
+}
+
 /// Generic workspace confinement check for prefix-matched commands:
 /// If any argument (`--flag=value`, attached short flag `-C../other`, external path, or in-workspace
 /// symlink escaping outside `authorized_roots`) resolves outside `authorized_roots`, require approval.
@@ -336,5 +360,31 @@ mod tests {
 
         let cargo_dir = user_home_dir().join(".cargo");
         assert!(validate_safe_workspace_dir(&cargo_dir).is_err());
+    }
+
+    #[test]
+    fn suggest_workspace_root_aligns_to_git_repo_and_stops_at_unsafe_ancestors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp_canon = canonicalize_clean(tmp.path()).unwrap();
+
+        // 1. Nested subdirectory inside a standard `.git/` repository aligns to repo root
+        let repo = tmp_canon.join("token-helper");
+        let deep_sub = repo.join("packages").join("api").join("src");
+        std::fs::create_dir_all(&deep_sub).unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        assert_eq!(suggest_workspace_root(&deep_sub), repo);
+        assert_eq!(suggest_workspace_root(&repo), repo);
+
+        // 2. Git worktree / submodule where `.git` is a regular file also aligns cleanly
+        let wt = tmp_canon.join("worktree-feat");
+        let wt_sub = wt.join("crates").join("core");
+        std::fs::create_dir_all(&wt_sub).unwrap();
+        std::fs::write(wt.join(".git"), "gitdir: /tmp/fake/.git/worktrees/feat\n").unwrap();
+        assert_eq!(suggest_workspace_root(&wt_sub), wt);
+
+        // 3. Non-Git directory stays on `cwd` without climbing into arbitrary parent folders
+        let plain = tmp_canon.join("plain-folder").join("nested");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert_eq!(suggest_workspace_root(&plain), plain);
     }
 }

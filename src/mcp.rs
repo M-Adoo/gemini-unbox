@@ -10,13 +10,15 @@
 use crate::exec::ExecResult;
 use crate::fs_store::{constant_time_eq, csprng_token_hex, now_unix_secs, update_json_locked};
 use crate::history::{
-    clear_recent_on_fast_pass, lookup_prior_allow_count, record_manual_execution,
+    clear_recent_on_fast_pass, clear_root_state_after_authorize, lookup_prior_allow_count,
+    note_untrusted_workspace, record_manual_execution,
 };
 use crate::i18n::{UiLang, system_ui_lang};
 use crate::installer::cleanup_default_install_dir;
 use crate::paths::shorten_home_path;
 use crate::policy::{
-    CommandRule, PolicyConfig, PolicyDecision, resolve_and_check_safe_dir, validate_argv_basic,
+    CommandRule, PolicyConfig, PolicyDecision, resolve_and_check_safe_dir, suggest_workspace_root,
+    validate_argv_basic,
 };
 use crate::prompts::{
     HOST_ALLOW_DESC, HOST_ALLOWLIST_DESC, HOST_EXEC_DESC, HOST_RUN_DESC, SERVER_INSTRUCTIONS,
@@ -677,6 +679,9 @@ fn execute_confirmed_and_record(
 ) -> (Value, bool) {
     if persist_rule && let Ok(Some((rule, auth_cwd))) = policy.primary_promotion_rule(argv, cwd) {
         let _ = policy.apply_scope_rule(cwd, auth_cwd, &rule);
+        if auth_cwd {
+            clear_root_state_after_authorize(policy, &suggest_workspace_root(cwd));
+        }
     }
 
     let exec_res = match run_on_host(argv, cwd, timeout_secs) {
@@ -789,17 +794,22 @@ fn run_host_check_or_fast_pass(policy: &PolicyConfig, args: Option<&Value>) -> (
             cwd_authorized,
             external_path_arg,
             ..
-        } => (
-            build_confirmation_required_payload(
-                policy,
-                &argv,
-                &cwd,
-                timeout_secs,
-                cwd_authorized,
-                external_path_arg,
-            ),
-            false,
-        ),
+        } => {
+            if !cwd_authorized && note_untrusted_workspace(policy, &cwd).is_some() {
+                ensure_companion_running();
+            }
+            (
+                build_confirmation_required_payload(
+                    policy,
+                    &argv,
+                    &cwd,
+                    timeout_secs,
+                    cwd_authorized,
+                    external_path_arg,
+                ),
+                false,
+            )
+        }
     }
 }
 
@@ -1085,5 +1095,49 @@ mod tests {
             Some(SERVER_VERSION)
         );
         assert_eq!(p_list["update"]["auto_update_enabled"], json!(false));
+    }
+
+    #[test]
+    fn host_run_in_untrusted_git_subdir_surfaces_aligned_pending_root_immediately() {
+        let base_dir = tempfile::tempdir().unwrap();
+        let repo = base_dir.path().join("token-helper");
+        let sub = repo.join("packages").join("api");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let repo = canonicalize_clean(&repo).unwrap();
+        let sub = canonicalize_clean(&sub).unwrap();
+
+        let policy = PolicyConfig {
+            allowed_roots: Vec::new(),
+            allowlist_path: base_dir.path().join("allowlist.json"),
+        };
+
+        let args = json!({
+            "argv": ["rustc", "--version"],
+            "cwd": sub.display().to_string(),
+        })
+        .to_string();
+
+        // Step 1: `host_run` returns CONFIRMATION_REQUIRED AND immediately populates `pending_root` aligned to `repo`
+        let (p_req, err) = call_tool_json(&policy, "host_run", &args);
+        assert!(!err);
+        assert_eq!(
+            p_req.get("status").and_then(Value::as_str),
+            Some("CONFIRMATION_REQUIRED")
+        );
+        let store = crate::history::HistoryStore::load(&crate::history::history_path_for(&policy));
+        assert_eq!(
+            store.pending_root.as_ref().map(|p| p.root_path.as_str()),
+            Some(repo.display().to_string().as_str())
+        );
+
+        // Step 2: `host_allow` from subdir authorizes `.git` repo root and clears `pending_root`
+        let next_args = p_req.get("next_arguments").unwrap().to_string();
+        let (_, err_allow) = call_tool_json(&policy, "host_allow", &next_args);
+        assert!(!err_allow);
+        assert_eq!(policy.display_roots(), vec![repo.display().to_string()]);
+        let store_after =
+            crate::history::HistoryStore::load(&crate::history::history_path_for(&policy));
+        assert!(store_after.pending_root.is_none());
     }
 }

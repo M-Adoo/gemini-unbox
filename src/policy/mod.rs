@@ -12,7 +12,10 @@ pub use rules::{
     ArgvClassification, CommandRule, RuleKind, ScopeRule, classify_argv, is_path_qualified,
     normalize_program_name, primary_scope_rule, validate_argv_basic,
 };
-pub use workspace::resolve_and_check_safe_dir;
+pub use workspace::{
+    is_path_inside_roots, resolve_and_check_safe_dir, suggest_workspace_root,
+    validate_safe_workspace_dir,
+};
 
 use crate::fs_store::{
     read_json_strict, update_json_locked, with_exclusive_lock, write_json_atomic,
@@ -27,7 +30,7 @@ use rules::{
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::path::{Path, PathBuf};
-use workspace::{find_external_path_arg, is_path_inside_roots};
+use workspace::find_external_path_arg;
 
 fn default_version() -> u32 {
     1
@@ -282,7 +285,8 @@ impl PolicyConfig {
         rule: &ScopeRule,
     ) -> Result<(), String> {
         if authorize_cwd {
-            let _ = self.add_allowed_root(&cwd.display().to_string())?;
+            let root = suggest_workspace_root(cwd);
+            let _ = self.add_allowed_root(&root.display().to_string())?;
         }
         match rule {
             ScopeRule::FolderOnly => Ok(()),

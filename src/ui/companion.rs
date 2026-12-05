@@ -10,12 +10,15 @@ use crate::env_bridge::{EnvBridge, env_bridge_path_for, mask_secret};
 use crate::exec::{active_exec_path, current_active_command_label};
 use crate::fs_store::{now_unix_secs, read_json_or_default, update_json_locked};
 use crate::history::{
-    HistoryStore, INFO_RECENT_TTL_SECS, dismiss_recent_entry, history_path_for,
-    promote_rule_to_allowlist,
+    HistoryStore, INFO_RECENT_TTL_SECS, active_pending_root_in, approve_pending_root,
+    clear_root_state_after_authorize, dismiss_pending_root, dismiss_recent_entry, history_path_for,
+    is_path_dismissed, promote_rule_to_allowlist,
 };
 use crate::i18n::{UiLang, parse_lang_tag, system_ui_lang};
 use crate::paths::{config_dir, shorten_home_path, truncate_end};
-use crate::policy::{CommandRule, PolicyConfig, PolicyDecision, RuleKind, ScopeRule};
+use crate::policy::{
+    CommandRule, PolicyConfig, PolicyDecision, RuleKind, ScopeRule, is_path_inside_roots,
+};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -131,6 +134,13 @@ pub fn save_anchor_offsets(right_inset: i64, bottom_offset: i64, fallback_xy: Op
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingRootRow {
+    pub full_path: String,
+    pub short_display: String,
+    pub folder_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecentRow {
     pub raw_argv: Vec<String>,
     pub display: String,
@@ -159,6 +169,7 @@ pub struct EnvRow {
 
 #[derive(Debug, Clone, Default)]
 pub struct CompanionSnapshot {
+    pub pending_root: Option<PendingRootRow>,
     pub recent: Vec<RecentRow>,
     pub rules: Vec<CommandRule>,
     pub roots: Vec<RootRow>,
@@ -172,6 +183,7 @@ pub struct CompanionSnapshot {
 impl CompanionSnapshot {
     pub fn capture(policy: &PolicyConfig) -> Self {
         let rules = policy.saved_rules();
+        let effective_roots = policy.effective_roots();
         let roots = policy
             .display_roots()
             .into_iter()
@@ -204,6 +216,25 @@ impl CompanionSnapshot {
 
         let now = now_unix_secs();
         let store = HistoryStore::load(&history_path_for(policy));
+        let pending_root = active_pending_root_in(&store, &effective_roots, now).map(|pr| {
+            let short_display = shorten_home_path(&pr.root_path);
+            let raw_name = Path::new(&pr.root_path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| short_display.clone());
+            PendingRootRow {
+                full_path: pr.root_path,
+                short_display,
+                folder_name: truncate_end(&raw_name, 16),
+            }
+        });
+        let pending_root_slice: Vec<PathBuf> = pending_root
+            .as_ref()
+            .map(|r| PathBuf::from(&r.full_path))
+            .into_iter()
+            .collect();
+
         let mut recent = Vec::new();
         for entry in &store.recent {
             let cwd_path = PathBuf::from(&entry.cwd);
@@ -229,6 +260,15 @@ impl CompanionSnapshot {
                     .map(|(r, _)| r),
                 None => None,
             };
+
+            // Deduplicate `FolderOnly` entries already surfaced by `pending_root` or muted via `×`
+            if effective_scope == Some(ScopeRule::FolderOnly)
+                && ((!pending_root_slice.is_empty()
+                    && is_path_inside_roots(&cwd_path, &pending_root_slice))
+                    || is_path_dismissed(&cwd_path, &store.dismissed_roots, now))
+            {
+                continue;
+            }
 
             // Non-promotable informational hints (`客户端复核` / `仅单次确认`) auto-expire after 20 minutes
             if effective_scope.is_none()
@@ -285,6 +325,7 @@ impl CompanionSnapshot {
         let aqua_ready = detect_aqua_ready();
 
         Self {
+            pending_root,
             recent,
             rules,
             roots,
@@ -324,6 +365,24 @@ pub enum RecentItemStatus {
     DynamicOneTime,
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub struct CollapsedRootPromptVm {
+    pub folder_label: String,
+    pub trust_btn: &'static str,
+    pub trusted_done_btn: &'static str,
+    pub dismiss_tooltip: &'static str,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub struct PendingRootCardVm {
+    pub title: String,
+    pub subtitle: &'static str,
+    pub tooltip: String,
+    pub trust_btn: &'static str,
+    pub trusted_done_btn: &'static str,
+    pub dismiss_tooltip: &'static str,
+}
+
 /// Pre-formatted view model consumed directly by OS renderers (`macos` & `win32`).
 #[cfg_attr(not(any(target_os = "macos", windows, test)), allow(dead_code))]
 pub struct CompanionViewModel {
@@ -334,6 +393,8 @@ pub struct CompanionViewModel {
     pub active_tab: DrawerTab,
     #[cfg_attr(not(windows), allow(dead_code))]
     pub collapsed_badge: String,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub collapsed_root_prompt: Option<CollapsedRootPromptVm>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub collapsed_pending_pill: Option<String>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -407,6 +468,8 @@ pub struct CompanionViewModel {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub add_folder_btn: &'static str,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub pending_root_card: Option<PendingRootCardVm>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub drawer_recent: Vec<RecentDrawerItemVm>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub drawer_rules: Vec<RuleDrawerItemVm>,
@@ -458,6 +521,7 @@ pub struct RecentRowVm {
     #[allow(dead_code)]
     pub tooltip: String,
     pub can_promote: bool,
+    pub action: UiAction,
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -502,6 +566,9 @@ pub enum UiAction {
     SwitchTab(DrawerTab),
     ToggleAutoUpdate,
     TriggerUpdate,
+    ApprovePendingRoot,
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    DismissPendingRoot,
     PromoteRecent(usize),
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     DismissRecent(usize),
@@ -674,6 +741,20 @@ impl CompanionController {
                 }
                 false
             }
+            UiAction::ApprovePendingRoot => {
+                if approve_pending_root(&self.policy).ok().flatten().is_some() {
+                    self.reload_now();
+                    return true;
+                }
+                false
+            }
+            UiAction::DismissPendingRoot => {
+                if dismiss_pending_root(&self.policy).unwrap_or(false) {
+                    self.reload_now();
+                    return true;
+                }
+                false
+            }
             UiAction::PromoteRecent(idx) => {
                 if let Some(row) = self.snapshot.recent.get(idx).cloned()
                     && let Some(scope) = &row.scope
@@ -726,7 +807,9 @@ impl CompanionController {
                 if let Some(dir) = picked_folder
                     && !dir.trim().is_empty()
                 {
-                    let _ = self.policy.add_allowed_root(dir.trim());
+                    if let Ok((_, canon)) = self.policy.add_allowed_root(dir.trim()) {
+                        clear_root_state_after_authorize(&self.policy, Path::new(&canon));
+                    }
                     self.active_tab = DrawerTab::Workspace;
                     self.tab_explicitly_chosen = true;
                     self.reload_now();
@@ -780,18 +863,76 @@ impl CompanionController {
     pub fn view_model_for_lang(&self, lang: UiLang) -> CompanionViewModel {
         let pending_n = self.snapshot.promotable_count();
         let rules_n = self.snapshot.rules.len();
-        let collapsed_badge = if pending_n > 0 {
+        let has_pending_root = self.snapshot.pending_root.is_some();
+
+        let collapsed_badge = if has_pending_root {
+            "◆ Unbox · 📁+".to_string()
+        } else if pending_n > 0 {
             format!("◆ Unbox · ⚡{}", pending_n)
         } else {
             "◆ Unbox".to_string()
         };
+
+        let trust_btn = lang.pick("+ 信任", "+ Trust");
+        let trusted_done_btn = lang.pick("✓ 已信任", "✓ Trusted");
+        let dismiss_root_tip = lang.pick(
+            "暂不信任此目录（24 小时内不再主动弹出）",
+            "Dismiss for now (muted for 24h)",
+        );
+
+        let collapsed_root_prompt =
+            self.snapshot
+                .pending_root
+                .as_ref()
+                .map(|pr| CollapsedRootPromptVm {
+                    folder_label: pr.folder_name.clone(),
+                    trust_btn,
+                    trusted_done_btn,
+                    dismiss_tooltip: dismiss_root_tip,
+                });
+
+        let pending_root_card = self.snapshot.pending_root.as_ref().map(|pr| {
+            let tooltip = match lang {
+                UiLang::Zh => format!(
+                    "项目根目录：{}\n点击「+ 信任」加入授权工作区，已有白名单命令立即免确认生效",
+                    pr.full_path
+                ),
+                UiLang::En => format!(
+                    "Project root: {}\nClick '+ Trust' to authorize this folder and activate your allowlist",
+                    pr.full_path
+                ),
+            };
+            PendingRootCardVm {
+                title: truncate_end(&pr.short_display, 44),
+                subtitle: lang.pick(
+                    "检测到新工作目录 · 授权后白名单即刻生效",
+                    "New project folder · Trust to activate allowlist",
+                ),
+                tooltip,
+                trust_btn,
+                trusted_done_btn,
+                dismiss_tooltip: dismiss_root_tip,
+            }
+        });
+
         let collapsed_pending_pill = (pending_n > 0).then(|| format!("⚡ {}", pending_n));
         let collapsed_update_pill = self
             .snapshot
             .available_update
             .as_ref()
             .map(|v| format!("v{} ↑", v));
-        let collapsed_hover_tooltip = if let Some(ref v) = self.snapshot.available_update {
+        let collapsed_hover_tooltip = if let Some(ref pr) = self.snapshot.pending_root {
+            match lang {
+                UiLang::Zh => format!(
+                    "检测到新工作目录：{}\n点「+ 信任」一键授权，点 × 暂不提示，或点左侧展开控制台",
+                    pr.short_display
+                ),
+                UiLang::En => format!(
+                    "New working directory: {}\nClick '+ Trust' to authorize, × to mute 24h, or click left to expand",
+                    pr.short_display
+                ),
+            }
+        } else if let Some(ref v) = self.snapshot.available_update {
             match lang {
                 UiLang::Zh => format!("发现新版本 v{} · 点击展开一键更新", v),
                 UiLang::En => format!("Update v{} available · Click to expand & install", v),
@@ -1044,19 +1185,29 @@ impl CompanionController {
             });
         }
 
-        let recent_rows = self
-            .snapshot
-            .recent
-            .iter()
-            .take(MAX_RECENT_WIN32_ROWS)
-            .enumerate()
-            .map(|(i, row)| RecentRowVm {
-                index: i,
+        let mut recent_rows = Vec::with_capacity(MAX_RECENT_WIN32_ROWS);
+        if let Some(ref pr) = self.snapshot.pending_root {
+            recent_rows.push(RecentRowVm {
+                index: 0,
+                label: format!("📁 {}", truncate_end(&pr.short_display, 30)),
+                tooltip: pr.full_path.clone(),
+                can_promote: true,
+                action: UiAction::ApprovePendingRoot,
+            });
+        }
+        for (cmd_idx, row) in self.snapshot.recent.iter().enumerate() {
+            if recent_rows.len() >= MAX_RECENT_WIN32_ROWS {
+                break;
+            }
+            let pos_idx = recent_rows.len();
+            recent_rows.push(RecentRowVm {
+                index: pos_idx,
                 label: format!("{}  ({}x)", row.display, row.count),
                 tooltip: row.short_cwd.clone(),
                 can_promote: row.scope.is_some(),
-            })
-            .collect();
+                action: UiAction::PromoteRecent(cmd_idx),
+            });
+        }
 
         let r_pages = total_pages(rules_n, RULES_PER_PAGE);
         let r_start = (self.rules_page * RULES_PER_PAGE).min(rules_n);
@@ -1124,6 +1275,7 @@ impl CompanionController {
             })
             .collect();
 
+        let recent_total = self.snapshot.recent.len() + usize::from(has_pending_root);
         let workspace_total = drawer_workspace.len();
         let header_title = format!("◆ Unbox v{}", env!("CARGO_PKG_VERSION"));
         let win32_header_title = match lang {
@@ -1141,6 +1293,7 @@ impl CompanionController {
             mode: self.mode,
             active_tab: self.active_tab,
             collapsed_badge,
+            collapsed_root_prompt,
             collapsed_pending_pill,
             collapsed_update_pill,
             collapsed_hover_tooltip,
@@ -1158,7 +1311,7 @@ impl CompanionController {
             tab_recent_title: lang.pick("⚡ 待提权", "⚡ Pending"),
             tab_rules_title: lang.pick("🛡 白名单", "🛡 Allowlist"),
             tab_workspace_title: lang.pick("📁 目录环境", "📁 Workspace"),
-            recent_total: self.snapshot.recent.len(),
+            recent_total,
             rules_total: rules_n,
             workspace_total,
             empty_recent_headline: lang.pick("暂无待提权的命令", "No Pending Commands"),
@@ -1190,6 +1343,7 @@ impl CompanionController {
                 "Drag header to dock · Auto-hides when occluded",
             ),
             add_folder_btn: lang.pick("+ 授权目录", "+ Add Folder"),
+            pending_root_card,
             drawer_recent,
             drawer_rules,
             drawer_workspace,
@@ -1235,7 +1389,10 @@ impl CompanionController {
 }
 
 fn default_smart_tab(snapshot: &CompanionSnapshot) -> DrawerTab {
-    if snapshot.promotable_count() > 0 || !snapshot.recent.is_empty() {
+    if snapshot.pending_root.is_some()
+        || snapshot.promotable_count() > 0
+        || !snapshot.recent.is_empty()
+    {
         DrawerTab::Recent
     } else if !snapshot.rules.is_empty() {
         DrawerTab::Rules
@@ -1257,7 +1414,7 @@ fn file_mtime(path: &Path) -> Option<SystemTime> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::history::record_manual_execution;
+    use crate::history::{note_untrusted_workspace, record_manual_execution};
     use crate::paths::canonicalize_clean;
 
     fn s(items: &[&str]) -> Vec<String> {
@@ -1282,12 +1439,15 @@ mod tests {
         let _ = record_manual_execution(&policy, &s(&["cargo", "clippy", "--all-targets"]), &repo);
 
         assert!(ctrl.poll_external_changes());
+        assert!(ctrl.snapshot.pending_root.is_some());
         assert_eq!(ctrl.snapshot.recent.len(), 1);
         assert_eq!(ctrl.snapshot.recent[0].count, 2);
 
-        // Verify both Chinese and English view models render complete localized copy
+        // Verify both Chinese and English view models render complete localized copy + root prompt
         let vm_zh = ctrl.view_model_for_lang(UiLang::Zh);
         assert_eq!(vm_zh.lang, UiLang::Zh);
+        assert!(vm_zh.collapsed_root_prompt.is_some());
+        assert!(vm_zh.pending_root_card.is_some());
         assert_eq!(vm_zh.collapsed_pending_pill.as_deref(), Some("⚡ 1"));
         assert_eq!(vm_zh.auto_update_label, "自动更新");
         assert_eq!(vm_zh.tab_recent_title, "⚡ 待提权");
@@ -1296,6 +1456,10 @@ mod tests {
 
         let vm_en = ctrl.view_model_for_lang(UiLang::En);
         assert_eq!(vm_en.lang, UiLang::En);
+        assert_eq!(
+            vm_en.collapsed_root_prompt.as_ref().unwrap().trust_btn,
+            "+ Trust"
+        );
         assert_eq!(vm_en.collapsed_pending_pill.as_deref(), Some("⚡ 1"));
         assert_eq!(vm_en.auto_update_label, "Auto-Update");
         assert_eq!(vm_en.tab_recent_title, "⚡ Pending");
@@ -1304,16 +1468,22 @@ mod tests {
         assert_eq!(vm_en.promote_prefix_btn, "+ Allow");
         assert!(vm_en.drawer_recent[0].subtitle.contains("Approved 2x"));
         assert!(vm_en.drawer_recent[0].tooltip.contains("Click '+ Allow'"));
-        assert!(vm_en.collapsed_hover_tooltip.contains("1 command ready"));
+        assert!(
+            vm_en
+                .collapsed_hover_tooltip
+                .contains("New working directory")
+        );
 
         assert!(ctrl.handle_action(UiAction::Expand, None));
         let vm = ctrl.view_model();
         assert_eq!(vm.mode, PanelMode::Expanded);
         assert_eq!(vm.active_tab, DrawerTab::Recent);
-        assert_eq!(vm.recent_rows.len(), 1);
-        assert!(vm.recent_rows[0].can_promote);
+        assert_eq!(vm.recent_rows.len(), 2);
+        assert_eq!(vm.recent_rows[0].action, UiAction::ApprovePendingRoot);
+        assert!(vm.recent_rows[1].can_promote);
 
         assert!(ctrl.handle_action(UiAction::PromoteRecent(0), None));
+        assert!(ctrl.snapshot.pending_root.is_none());
         assert!(ctrl.snapshot.recent.is_empty());
         assert!(ctrl.view_model().collapsed_pending_pill.is_none());
         assert_eq!(ctrl.snapshot.rules.len(), 1);
@@ -1328,6 +1498,40 @@ mod tests {
             ctrl.view_model_for_lang(UiLang::En).drawer_rules[0].subtitle,
             "Prefix rule · Runs without prompts for any args"
         );
+
+        // Verify 1-click DismissPendingRoot (`×`) and ApprovePendingRoot (`+ 信任`) on new repos
+        let repo_new1 = dir.path().join("token-helper");
+        let repo_new2 = dir.path().join("bay-next");
+        fs::create_dir_all(repo_new1.join("packages/api")).unwrap();
+        fs::create_dir_all(repo_new1.join(".git")).unwrap();
+        fs::create_dir_all(&repo_new2).unwrap();
+        let sub_new1 = canonicalize_clean(&repo_new1.join("packages/api")).unwrap();
+        let repo_new2 = canonicalize_clean(&repo_new2).unwrap();
+
+        assert!(note_untrusted_workspace(&policy, &sub_new1).is_some());
+        assert!(ctrl.poll_external_changes());
+        assert_eq!(
+            ctrl.snapshot
+                .pending_root
+                .as_ref()
+                .map(|r| r.folder_name.as_str()),
+            Some("token-helper")
+        );
+        assert!(ctrl.handle_action(UiAction::DismissPendingRoot, None));
+        assert!(ctrl.snapshot.pending_root.is_none());
+
+        assert!(note_untrusted_workspace(&policy, &repo_new2).is_some());
+        assert!(ctrl.poll_external_changes());
+        assert_eq!(
+            ctrl.snapshot
+                .pending_root
+                .as_ref()
+                .map(|r| r.folder_name.as_str()),
+            Some("bay-next")
+        );
+        assert!(ctrl.handle_action(UiAction::ApprovePendingRoot, None));
+        assert!(ctrl.snapshot.pending_root.is_none());
+        assert_eq!(ctrl.snapshot.roots.len(), 2);
 
         // Client-reviewed command surfaces as ClientReview without lighting up collapsed_pending_pill,
         // and can be dismissed via `UiAction::DismissRecent(0)`!
@@ -1353,16 +1557,16 @@ mod tests {
             .unwrap();
         bridge.save(&env_path).unwrap();
         assert!(ctrl.poll_external_changes());
-        assert_eq!(ctrl.view_model().workspace_total, 2);
+        assert_eq!(ctrl.view_model().workspace_total, 3);
         assert!(
-            ctrl.view_model_for_lang(UiLang::En).drawer_workspace[1]
+            ctrl.view_model_for_lang(UiLang::En).drawer_workspace[2]
                 .subtitle
                 .contains("Scoped env var")
         );
         assert!(ctrl.handle_action(UiAction::SwitchTab(DrawerTab::Workspace), None));
         assert_eq!(ctrl.active_tab, DrawerTab::Workspace);
         assert!(ctrl.handle_action(UiAction::RemoveEnv(0), None));
-        assert_eq!(ctrl.view_model().workspace_total, 1);
+        assert_eq!(ctrl.view_model().workspace_total, 2);
 
         assert!(ctrl.handle_action(UiAction::RemoveRule(0), None));
         assert_eq!(ctrl.snapshot.rules.len(), 0);

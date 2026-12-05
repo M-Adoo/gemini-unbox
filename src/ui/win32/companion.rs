@@ -494,7 +494,7 @@ unsafe fn rebuild_win32_ui(hwnd: HWND, g: &mut WinCompanionGlobal) {
                                 64,
                                 22,
                                 ui_f,
-                                Some(UiAction::PromoteRecent(row.index)),
+                                Some(row.action),
                             );
                         } else {
                             add_ctrl(
