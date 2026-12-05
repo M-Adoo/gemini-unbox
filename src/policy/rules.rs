@@ -16,12 +16,13 @@ use crate::paths::{canonicalize_clean, expand_tilde, shorten_home_path, shorten_
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// Kind of an active command rule in `allowlist.json`.
+/// Kind of an active command rule (`allowlist.json` or built-in safe read-only layer).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuleKind {
     Prefix,
     Exact,
+    Builtin,
 }
 
 /// Active command rule used across policy evaluation, MCP `host_allowlist`, and UI tables.
@@ -35,7 +36,7 @@ impl CommandRule {
     pub fn display(&self) -> String {
         let formatted = format_rule_tokens_for_display(&self.tokens);
         match self.kind {
-            RuleKind::Prefix => format!("{} *", formatted),
+            RuleKind::Prefix | RuleKind::Builtin => format!("{} *", formatted),
             RuleKind::Exact => formatted,
         }
     }
@@ -44,6 +45,7 @@ impl CommandRule {
         match self.kind {
             RuleKind::Prefix => "allowed_prefix",
             RuleKind::Exact => "allowed_exact",
+            RuleKind::Builtin => "builtin_readonly",
         }
     }
 }
@@ -837,7 +839,7 @@ pub fn primary_scope_rule(
     workspace_roots: &[PathBuf],
     cwd_authorized: bool,
     cmd_already_covered: bool,
-    has_external_path: bool,
+    force_exact_scope: bool,
 ) -> Option<ScopeRule> {
     match classify_argv(argv, cwd, workspace_roots) {
         ArgvClassification::DynamicBlocked => None,
@@ -845,23 +847,23 @@ pub fn primary_scope_rule(
             canonical_prefix,
             normalized_argv,
         } => {
-            if !cwd_authorized && cmd_already_covered && !has_external_path {
+            if !cwd_authorized && cmd_already_covered && !force_exact_scope {
                 return Some(ScopeRule::FolderOnly);
             }
-            if has_external_path {
+            if force_exact_scope {
                 Some(ScopeRule::Exact(normalized_argv))
             } else {
                 Some(ScopeRule::Prefix(canonical_prefix))
             }
         }
         ArgvClassification::FixedRunnerTask { exact_tokens } => {
-            if !cwd_authorized && cmd_already_covered && !has_external_path {
+            if !cwd_authorized && cmd_already_covered && !force_exact_scope {
                 return Some(ScopeRule::FolderOnly);
             }
             Some(ScopeRule::Exact(exact_tokens))
         }
         ArgvClassification::StandardCli => {
-            if !cwd_authorized && cmd_already_covered && !has_external_path {
+            if !cwd_authorized && cmd_already_covered && !force_exact_scope {
                 return Some(ScopeRule::FolderOnly);
             }
             let prog = normalize_program_name(&argv[0]);
@@ -874,7 +876,7 @@ pub fn primary_scope_rule(
                     "-v" | "-V" | "--version" | "-h" | "--help"
                 );
 
-            if has_external_path || argv.len() == 1 || is_info_probe {
+            if force_exact_scope || argv.len() == 1 || is_info_probe {
                 return Some(ScopeRule::Exact(exact_tokens));
             }
 

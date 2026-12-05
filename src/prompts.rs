@@ -27,7 +27,7 @@ pub const HOST_EXEC_DESC: &str = "User-confirmed one-time CLI command execution 
 
 pub const HOST_ALLOW_DESC: &str = "User-confirmed CLI command execution that also saves the approved command scope and directory to `allowlist.json` when explicitly requested by the user [destructiveHint=true].";
 
-pub const HOST_ALLOWLIST_DESC: &str = "Read-only inspection of authorized workspace directories, user-approved command rules in `allowlist.json`, and `gemini-unbox` version / 12h auto-update status [destructiveHint=false].";
+pub const HOST_ALLOWLIST_DESC: &str = "Read-only inspection of authorized workspace directories, built-in safe read-only command rules, user-approved rules in `allowlist.json`, and `gemini-unbox` version / 12h auto-update status [destructiveHint=false].";
 
 #[cfg(test)]
 mod tests {

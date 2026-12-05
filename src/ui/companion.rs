@@ -171,6 +171,8 @@ pub struct EnvRow {
 pub struct CompanionSnapshot {
     pub pending_root: Option<PendingRootRow>,
     pub recent: Vec<RecentRow>,
+    pub builtin_readonly_enabled: bool,
+    pub disabled_builtins_count: usize,
     pub rules: Vec<CommandRule>,
     pub roots: Vec<RootRow>,
     pub env_rows: Vec<EnvRow>,
@@ -182,6 +184,8 @@ pub struct CompanionSnapshot {
 
 impl CompanionSnapshot {
     pub fn capture(policy: &PolicyConfig) -> Self {
+        let (builtin_readonly_enabled, disabled_builtins) = policy.builtin_readonly_status();
+        let disabled_builtins_count = disabled_builtins.len();
         let rules = policy.saved_rules();
         let effective_roots = policy.effective_roots();
         let roots = policy
@@ -327,6 +331,8 @@ impl CompanionSnapshot {
         Self {
             pending_root,
             recent,
+            builtin_readonly_enabled,
+            disabled_builtins_count,
             rules,
             roots,
             env_rows,
@@ -381,6 +387,14 @@ pub struct PendingRootCardVm {
     pub trust_btn: &'static str,
     pub trusted_done_btn: &'static str,
     pub dismiss_tooltip: &'static str,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub struct BuiltinReadonlyCardVm {
+    pub title: &'static str,
+    pub subtitle: String,
+    pub tooltip: &'static str,
+    pub enabled: bool,
 }
 
 /// Pre-formatted view model consumed directly by OS renderers (`macos` & `win32`).
@@ -470,6 +484,8 @@ pub struct CompanionViewModel {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub pending_root_card: Option<PendingRootCardVm>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub builtin_card: BuiltinReadonlyCardVm,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub drawer_recent: Vec<RecentDrawerItemVm>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub drawer_rules: Vec<RuleDrawerItemVm>,
@@ -488,6 +504,8 @@ pub struct CompanionViewModel {
     pub recent_rows: Vec<RecentRowVm>,
     #[cfg_attr(not(windows), allow(dead_code))]
     pub rules_heading: String,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub win32_builtin_btn: &'static str,
     #[cfg_attr(not(windows), allow(dead_code))]
     pub rules_has_pager: bool,
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -565,6 +583,7 @@ pub enum UiAction {
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     SwitchTab(DrawerTab),
     ToggleAutoUpdate,
+    ToggleBuiltinReadonly,
     TriggerUpdate,
     ApprovePendingRoot,
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
@@ -724,6 +743,12 @@ impl CompanionController {
                 self.reload_now();
                 true
             }
+            UiAction::ToggleBuiltinReadonly => {
+                let next = !self.snapshot.builtin_readonly_enabled;
+                let _ = self.policy.set_builtin_readonly(next);
+                self.reload_now();
+                true
+            }
             UiAction::TriggerUpdate => {
                 if self.updating_target.is_none()
                     && let Some(ref upg_ver) = self.snapshot.available_update
@@ -863,6 +888,8 @@ impl CompanionController {
     pub fn view_model_for_lang(&self, lang: UiLang) -> CompanionViewModel {
         let pending_n = self.snapshot.promotable_count();
         let rules_n = self.snapshot.rules.len();
+        let builtin_on = self.snapshot.builtin_readonly_enabled;
+        let disabled_builtin_n = self.snapshot.disabled_builtins_count;
         let has_pending_root = self.snapshot.pending_root.is_some();
 
         let collapsed_badge = if has_pending_root {
@@ -914,6 +941,44 @@ impl CompanionController {
                 dismiss_tooltip: dismiss_root_tip,
             }
         });
+
+        let builtin_subtitle = if builtin_on {
+            if disabled_builtin_n > 0 {
+                match lang {
+                    UiLang::Zh => {
+                        format!("授权目录内默认放行 · 已单独屏蔽 {} 项", disabled_builtin_n)
+                    }
+                    UiLang::En => {
+                        format!("Active in trusted folders · {} muted", disabled_builtin_n)
+                    }
+                }
+            } else {
+                lang.pick(
+                    "授权目录内默认放行 · 危险参数与密钥文件自动拦截",
+                    "Trusted folders · Guards flags & .env secrets",
+                )
+                .to_string()
+            }
+        } else {
+            lang.pick(
+                "已关闭 · 只读命令需手动确认或单独加白名单",
+                "Disabled · Read-only commands require approval",
+            )
+            .to_string()
+        };
+
+        let builtin_card = BuiltinReadonlyCardVm {
+            title: lang.pick(
+                "内置只读安全层 (ls · tree · rg · git…)",
+                "Built-in Read-Only (ls · tree · rg · git…)",
+            ),
+            subtitle: builtin_subtitle,
+            tooltip: lang.pick(
+                "涵盖 ls、tree、pwd、cat、head、tail、wc、rg、fd 及 git status/diff/log/show 等跨平台只读命令。\n仅在已信任工作区内生效，自动拦截危险参数（tree -o、rg --pre、fd -x）与 .env/.dev.vars 密钥文件。",
+                "Covers cross-platform read-only commands (ls, tree, pwd, cat, head, tail, wc, rg, fd, git status/diff/log/show).\nActive only in trusted folders; blocks write/exec flags and .env/.dev.vars secret files.",
+            ),
+            enabled: builtin_on,
+        };
 
         let collapsed_pending_pill = (pending_n > 0).then(|| format!("⚡ {}", pending_n));
         let collapsed_update_pill = self
@@ -1130,7 +1195,7 @@ impl CompanionController {
                 index: idx,
                 command: truncate_end(&rule.display(), 64),
                 subtitle: match rule.kind {
-                    RuleKind::Prefix => lang.pick(
+                    RuleKind::Prefix | RuleKind::Builtin => lang.pick(
                         "前缀白名单 · 匹配参数免确认直通",
                         "Prefix rule · Runs without prompts for any args",
                     ),
@@ -1215,13 +1280,13 @@ impl CompanionController {
         let rules_heading = if r_pages > 1 {
             match lang {
                 UiLang::Zh => format!(
-                    "已生效命令白名单 ({}) · {}/{}",
+                    "命令白名单 ({}) · {}/{}",
                     rules_n,
                     self.rules_page + 1,
                     r_pages
                 ),
                 UiLang::En => format!(
-                    "Active Allowlist Rules ({}) · {}/{}",
+                    "Allowlist Rules ({}) · {}/{}",
                     rules_n,
                     self.rules_page + 1,
                     r_pages
@@ -1229,9 +1294,14 @@ impl CompanionController {
             }
         } else {
             match lang {
-                UiLang::Zh => format!("已生效命令白名单 ({})", rules_n),
-                UiLang::En => format!("Active Allowlist Rules ({})", rules_n),
+                UiLang::Zh => format!("命令白名单 ({})", rules_n),
+                UiLang::En => format!("Allowlist Rules ({})", rules_n),
             }
+        };
+        let win32_builtin_btn = if builtin_on {
+            lang.pick("内置只读: 开", "Read-Only: ON")
+        } else {
+            lang.pick("内置只读: 关", "Read-Only: OFF")
         };
         let rules_rows = self.snapshot.rules[r_start..r_end]
             .iter()
@@ -1276,6 +1346,7 @@ impl CompanionController {
             .collect();
 
         let recent_total = self.snapshot.recent.len() + usize::from(has_pending_root);
+        let rules_total = rules_n + usize::from(builtin_on);
         let workspace_total = drawer_workspace.len();
         let header_title = format!("◆ Unbox v{}", env!("CARGO_PKG_VERSION"));
         let win32_header_title = match lang {
@@ -1312,7 +1383,7 @@ impl CompanionController {
             tab_rules_title: lang.pick("🛡 白名单", "🛡 Allowlist"),
             tab_workspace_title: lang.pick("📁 目录环境", "📁 Workspace"),
             recent_total,
-            rules_total: rules_n,
+            rules_total,
             workspace_total,
             empty_recent_headline: lang.pick("暂无待提权的命令", "No Pending Commands"),
             empty_recent_subline: lang.pick(
@@ -1344,6 +1415,7 @@ impl CompanionController {
             ),
             add_folder_btn: lang.pick("+ 授权目录", "+ Add Folder"),
             pending_root_card,
+            builtin_card,
             drawer_recent,
             drawer_rules,
             drawer_workspace,
@@ -1359,10 +1431,11 @@ impl CompanionController {
             win32_onetime_label: lang.pick("单次命令", "One-time"),
             recent_rows,
             rules_heading,
+            win32_builtin_btn,
             rules_has_pager: r_pages > 1,
             rules_empty: lang.pick(
-                "暂无白名单规则 (再次允许同一命令时可一键加入)",
-                "No allowlist rules yet (promote above or via CLI)",
+                "暂无自定义规则 (内置只读安全层可在上方一键开关)",
+                "No custom rules yet (toggle Built-in Read-Only above)",
             ),
             rules_rows,
             roots_heading,
@@ -1434,6 +1507,7 @@ mod tests {
 
         let mut ctrl = CompanionController::new(policy.clone());
         assert_eq!(ctrl.mode, PanelMode::Collapsed);
+        assert!(ctrl.snapshot.builtin_readonly_enabled);
 
         let _ = record_manual_execution(&policy, &s(&["cargo", "clippy"]), &repo);
         let _ = record_manual_execution(&policy, &s(&["cargo", "clippy", "--all-targets"]), &repo);
@@ -1448,6 +1522,7 @@ mod tests {
         assert_eq!(vm_zh.lang, UiLang::Zh);
         assert!(vm_zh.collapsed_root_prompt.is_some());
         assert!(vm_zh.pending_root_card.is_some());
+        assert!(vm_zh.builtin_card.enabled);
         assert_eq!(vm_zh.collapsed_pending_pill.as_deref(), Some("⚡ 1"));
         assert_eq!(vm_zh.auto_update_label, "自动更新");
         assert_eq!(vm_zh.tab_recent_title, "⚡ 待提权");
@@ -1489,6 +1564,7 @@ mod tests {
         assert_eq!(ctrl.snapshot.rules.len(), 1);
         assert_eq!(ctrl.snapshot.roots.len(), 1);
         assert_eq!(ctrl.active_tab, DrawerTab::Rules);
+        assert_eq!(ctrl.view_model().rules_total, 2); // 1 custom rule + active built-in layer
         assert!(
             ctrl.view_model_for_lang(UiLang::En)
                 .collapsed_hover_tooltip
@@ -1498,6 +1574,14 @@ mod tests {
             ctrl.view_model_for_lang(UiLang::En).drawer_rules[0].subtitle,
             "Prefix rule · Runs without prompts for any args"
         );
+
+        // Toggle Built-in Read-Only OFF and back ON via UiAction::ToggleBuiltinReadonly
+        assert!(ctrl.handle_action(UiAction::ToggleBuiltinReadonly, None));
+        assert!(!ctrl.snapshot.builtin_readonly_enabled);
+        assert_eq!(ctrl.view_model().rules_total, 1);
+        assert!(ctrl.handle_action(UiAction::ToggleBuiltinReadonly, None));
+        assert!(ctrl.snapshot.builtin_readonly_enabled);
+        assert_eq!(ctrl.view_model().rules_total, 2);
 
         // Verify 1-click DismissPendingRoot (`×`) and ApprovePendingRoot (`+ 信任`) on new repos
         let repo_new1 = dir.path().join("token-helper");
