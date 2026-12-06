@@ -7,7 +7,7 @@
 
 **Turn Gemini Desktop App into a full local Code Agent.**
 
-Gemini Pro / Ultra already gives you generous frontier-model usage, yet its built-in sandbox is cut off from your local toolchains, `git`/`gh` auth, and network. `gemini-unbox` is a **~800 KB single-binary Rust MCP** (macOS & Windows) that unlocks your real machine — build, test, fix, and commit directly in your repo with **1-click native approval**.
+Gemini Pro / Ultra already gives you generous frontier-model usage, yet its built-in sandbox is cut off from your local toolchains, `git`/`gh` auth, and network. `gemini-unbox` is a **~800 KB single-binary Rust MCP** (macOS & experimental Windows) that unlocks your real machine — build, test, fix, and commit directly in your repo with **1-click native approval**.
 
 | 1. 1-Click Native Approval & Quiet `◆ Unbox` Capsule | 2. Real Host Execution & 1-Click Rule Promotion |
 | :---: | :---: |
@@ -23,7 +23,9 @@ Gemini Pro / Ultra already gives you generous frontier-model usage, yet its buil
 curl -fsSL https://github.com/M-Adoo/gemini-unbox/releases/latest/download/install.sh | sh
 ```
 
-**Windows (PowerShell — x64 & ARM64):**
+**Windows (PowerShell — x64 & ARM64, Unverified on Real Hardware):**
+
+> **Note**: Windows builds (`x64` & `ARM64`) compile cleanly and pass automated CI checks (`windows-latest`), **but have not yet been verified end-to-end on a real Windows machine**. Issues and feedback are welcome.
 
 ```powershell
 powershell -ExecutionPolicy ByPass -c "irm https://github.com/M-Adoo/gemini-unbox/releases/latest/download/install.ps1 | iex"
@@ -51,8 +53,8 @@ gemini-unbox install
 **Option C — Standalone binary from [GitHub Releases](https://github.com/M-Adoo/gemini-unbox/releases/latest):**
 
 - **macOS (Apple Silicon, macOS 15+)**: `gemini-unbox-aarch64-apple-darwin`
-- **Windows (x64)**: `gemini-unbox-x86_64-pc-windows-msvc.exe`
-- **Windows (ARM64)**: `gemini-unbox-aarch64-pc-windows-msvc.exe`
+- **Windows (x64, unverified on real hardware)**: `gemini-unbox-x86_64-pc-windows-msvc.exe`
+- **Windows (ARM64, unverified on real hardware)**: `gemini-unbox-aarch64-pc-windows-msvc.exe`
 
 ```bash
 # macOS:
