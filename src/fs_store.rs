@@ -351,14 +351,21 @@ where
     })
 }
 
-/// Spawn a quiet background process without flashing a console window on Windows,
-/// reaping its exit status on a lightweight thread so long-lived daemons never leave zombies.
+/// Spawn a quiet background process isolated in its own process group on Unix (and without
+/// flashing a console window on Windows), reaping its exit status on a lightweight thread so
+/// long-lived daemons never leave zombies.
 pub fn spawn_detached(exe: &Path, args: &[&str]) -> bool {
     let mut cmd = Command::new(exe);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
 
     #[cfg(windows)]
     {

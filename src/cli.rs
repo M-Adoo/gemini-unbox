@@ -66,6 +66,7 @@ enum Subcommand {
         force_stdio: bool,
     },
     RunnerDaemon,
+    RebootstrapAgent,
     Companion,
     UpdateTick,
     ToastNotify {
@@ -122,6 +123,18 @@ pub fn run() {
             #[cfg(not(target_os = "macos"))]
             {
                 eprintln!("--runner-daemon is only used on macOS.");
+                std::process::exit(1);
+            }
+        }
+        Subcommand::RebootstrapAgent => {
+            #[cfg(target_os = "macos")]
+            if let Err(e) = runner::run_detached_rebootstrap() {
+                eprintln!("LaunchAgent re-bootstrap error: {}", e);
+                std::process::exit(1);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                eprintln!("--rebootstrap-agent is only used on macOS.");
                 std::process::exit(1);
             }
         }
@@ -544,6 +557,9 @@ fn parse_cli(args: &[String]) -> Result<(Vec<PathBuf>, Option<PathBuf>, Subcomma
             Long("stdio") => force_stdio = true,
             Long("runner-daemon") => {
                 return Ok((roots, allowlist_path, Subcommand::RunnerDaemon));
+            }
+            Long("rebootstrap-agent") => {
+                return Ok((roots, allowlist_path, Subcommand::RebootstrapAgent));
             }
             Long("companion") => {
                 return Ok((roots, allowlist_path, Subcommand::Companion));
@@ -1576,6 +1592,9 @@ mod tests {
 
         let (_, _, cmd_tick) = parse_cli(&vec_s(&["--update-tick"])).unwrap();
         assert!(matches!(cmd_tick, Subcommand::UpdateTick));
+
+        let (_, _, cmd_reboot) = parse_cli(&vec_s(&["--rebootstrap-agent"])).unwrap();
+        assert!(matches!(cmd_reboot, Subcommand::RebootstrapAgent));
 
         let (_, _, cmd_ui) = parse_cli(&vec_s(&["ui", "show"])).unwrap();
         assert!(matches!(cmd_ui, Subcommand::Ui(UiCmd::Show)));

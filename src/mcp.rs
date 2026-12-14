@@ -354,10 +354,7 @@ pub fn handle_request(policy: &PolicyConfig, req: &Value) -> Option<Value> {
             ))
         }
         "ping" => Some(jsonrpc_result(id, json!({}))),
-        "tools/list" => Some(jsonrpc_result(
-            id,
-            json!({ "tools": build_tools_list(policy) }),
-        )),
+        "tools/list" => Some(jsonrpc_result(id, json!({ "tools": build_tools_list() }))),
         "tools/call" => Some(handle_tool_call(policy, id, params)),
         _ => Some(jsonrpc_error(
             id,
@@ -367,7 +364,7 @@ pub fn handle_request(policy: &PolicyConfig, req: &Value) -> Option<Value> {
     }
 }
 
-fn build_exec_input_schema(roots_display: &str, include_decision_fields: bool) -> Value {
+fn build_exec_input_schema(include_decision_fields: bool) -> Value {
     let mut props = Map::new();
     props.insert(
         "argv".to_string(),
@@ -382,10 +379,7 @@ fn build_exec_input_schema(roots_display: &str, include_decision_fields: bool) -
         "cwd".to_string(),
         json!({
             "type": "string",
-            "description": format!(
-                "Local working directory (~ supported). Currently authorized roots: [{}]",
-                roots_display
-            ),
+            "description": "Local working directory (~ supported). Pass any safe project directory — authorized workspace roots are checked live from `allowlist.json` on each call (call `host_allowlist` to inspect), and untrusted folders automatically surface a 1-click `+ Trust` prompt.",
         }),
     );
     props.insert(
@@ -421,15 +415,9 @@ fn build_exec_input_schema(roots_display: &str, include_decision_fields: bool) -
     })
 }
 
-fn build_tools_list(policy: &PolicyConfig) -> Value {
-    let roots = policy.display_roots();
-    let roots_display = if roots.is_empty() {
-        "none yet".to_string()
-    } else {
-        roots.join(", ")
-    };
-    let run_schema = build_exec_input_schema(&roots_display, true);
-    let confirm_schema = build_exec_input_schema(&roots_display, false);
+fn build_tools_list() -> Value {
+    let run_schema = build_exec_input_schema(true);
+    let confirm_schema = build_exec_input_schema(false);
 
     json!([
         {
@@ -1172,5 +1160,47 @@ mod tests {
         let store_after =
             crate::history::HistoryStore::load(&crate::history::history_path_for(&policy));
         assert!(store_after.pending_root.is_none());
+    }
+
+    #[test]
+    fn tools_list_schema_is_cache_safe_and_never_embeds_point_in_time_roots() {
+        let base_dir = tempfile::tempdir().unwrap();
+        let repo = base_dir.path().join("my-app");
+        fs::create_dir_all(&repo).unwrap();
+        let repo = canonicalize_clean(&repo).unwrap();
+
+        let empty_policy = PolicyConfig {
+            allowed_roots: Vec::new(),
+            allowlist_path: base_dir.path().join("empty_allowlist.json"),
+        };
+        let populated_policy = PolicyConfig {
+            allowed_roots: vec![repo.clone()],
+            allowlist_path: base_dir.path().join("populated_allowlist.json"),
+        };
+
+        let list_req: Value =
+            serde_json::from_str(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).unwrap();
+        let resp_empty = handle_request(&empty_policy, &list_req).unwrap();
+        let resp_populated = handle_request(&populated_policy, &list_req).unwrap();
+        assert_eq!(
+            resp_empty, resp_populated,
+            "tools/list schema must remain invariant across dynamic workspace root changes so client schema caches never go stale"
+        );
+
+        let tools = resp_empty["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 4);
+        for tool_name in ["host_run", "host_exec", "host_allow"] {
+            let tool = tools
+                .iter()
+                .find(|t| t["name"] == json!(tool_name))
+                .expect("tool present");
+            let cwd_desc = tool["inputSchema"]["properties"]["cwd"]["description"]
+                .as_str()
+                .expect("cwd description string");
+            assert!(!cwd_desc.contains("Currently authorized roots"));
+            assert!(!cwd_desc.contains("none yet"));
+            assert!(!cwd_desc.contains(&repo.display().to_string()));
+            assert!(cwd_desc.contains("allowlist.json"));
+        }
     }
 }

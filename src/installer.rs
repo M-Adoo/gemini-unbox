@@ -136,6 +136,9 @@ pub fn install_binary_atomically(src: &Path, dest: &Path) -> Result<PathBuf, Str
 
         #[cfg(not(windows))]
         {
+            #[cfg(target_os = "macos")]
+            prepare_macos_staged_binary(staged.path());
+
             staged.persist(dest).map_err(|err| {
                 format!(
                     "failed to finalize installed binary '{}': {}",
@@ -144,19 +147,70 @@ pub fn install_binary_atomically(src: &Path, dest: &Path) -> Result<PathBuf, Str
                 )
             })?;
         }
+    } else {
+        #[cfg(target_os = "macos")]
+        strip_macos_quarantine(dest);
     }
 
-    #[cfg(target_os = "macos")]
-    {
-        let _ = Command::new("/usr/bin/xattr")
-            .args(["-d", "com.apple.quarantine"])
-            .arg(dest)
+    Ok(canonicalize_clean(dest).unwrap_or_else(|_| dest.to_path_buf()))
+}
+
+#[cfg(target_os = "macos")]
+fn strip_macos_quarantine(path: &Path) {
+    let _ = Command::new("/usr/bin/xattr")
+        .args(["-d", "com.apple.quarantine"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(target_os = "macos")]
+fn is_macho_binary(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    if f.read_exact(&mut magic).is_err() {
+        return false;
+    }
+    matches!(
+        u32::from_be_bytes(magic),
+        0xFEED_FACF | 0xCFFA_EDFE | 0xFEED_FACE | 0xCEFA_EDFE | 0xCAFE_BABE | 0xBEBA_FECA
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn prepare_macos_staged_binary(staged_path: &Path) {
+    strip_macos_quarantine(staged_path);
+    if !is_macho_binary(staged_path) {
+        return;
+    }
+    let sig_valid = Command::new("/usr/bin/codesign")
+        .args(["--verify", "--strict"])
+        .arg(staged_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !sig_valid {
+        let _ = Command::new("/usr/bin/codesign")
+            .args([
+                "--force",
+                "--sign",
+                "-",
+                "--identifier",
+                "io.gemini-unbox.bin",
+            ])
+            .arg(staged_path)
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
     }
-
-    Ok(canonicalize_clean(dest).unwrap_or_else(|_| dest.to_path_buf()))
 }
 
 pub fn strip_v_prefix(tag: &str) -> &str {
