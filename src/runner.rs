@@ -106,7 +106,6 @@ mod imp {
     #[cfg(not(test))]
     use crate::exec::ExecResult;
     use crate::exec::{macos_session_name, run_command_direct};
-    use crate::fs_store::is_gemini_unbox_process;
     use crate::paths::{config_dir, user_home_dir};
     use crate::policy::{resolve_and_check_safe_dir, validate_argv_basic};
     use serde::{Deserialize, Serialize};
@@ -276,6 +275,13 @@ mod imp {
             return Some(());
         }
 
+        if req.get("rebootstrap").and_then(Value::as_bool) == Some(true) {
+            let bin = installed_or_current_binary_path();
+            let ok = spawn_rebootstrap_helper(&bin);
+            let _ = send_json_line(&mut stream, &json!({ "ok": ok, "rebootstrapping": ok }));
+            return Some(());
+        }
+
         if req.get("reload").and_then(Value::as_bool) == Some(true) {
             RELOADING.store(true, Ordering::SeqCst);
             let _ = send_json_line(&mut stream, &json!({ "ok": true }));
@@ -433,41 +439,45 @@ mod imp {
         ping_daemon_with_pid().map(|(s, v, _)| (s, v))
     }
 
-    pub fn reload_running_daemon() -> Option<String> {
-        crate::ui::stop_companion_process();
-        let old_pid = ping_daemon_with_pid().and_then(|(_, _, p)| p);
-        let _ = rpc_call(&json!({ "reload": true }), Duration::from_secs(2));
-
-        thread::sleep(Duration::from_millis(120));
-        let still_old = match ping_daemon_with_pid() {
-            Some((_, _, None)) => true,
-            Some((_, _, Some(cur))) if Some(cur) == old_pid => true,
-            _ => false,
-        };
-        if still_old
-            && let Some(pid) = old_pid
-            && pid > 1
-            && is_gemini_unbox_process(pid as i32)
-        {
-            unsafe {
-                let _ = libc::kill(pid as i32, libc::SIGTERM);
-            }
+    fn installed_or_current_binary_path() -> PathBuf {
+        let (install_dir, is_custom) = crate::paths::default_install_dir();
+        let installed = install_dir.join(crate::paths::installed_binary_name());
+        if !is_custom && installed.is_file() {
+            return installed;
         }
-
-        for _ in 0..40 {
-            thread::sleep(Duration::from_millis(60));
-            if let Some((session, _, new_pid)) = ping_daemon_with_pid()
-                && new_pid.is_some()
-                && new_pid != old_pid
-            {
-                return Some(session);
-            }
-        }
-        None
+        std::env::current_exe().unwrap_or(installed)
     }
 
-    pub fn install_launch_agent(binary_path: &Path) -> Result<String, String> {
-        crate::ui::stop_companion_process();
+    fn spawn_rebootstrap_helper(binary_path: &Path) -> bool {
+        use std::os::unix::process::CommandExt;
+
+        let mut cmd = Command::new(binary_path);
+        cmd.arg("--rebootstrap-agent")
+            .env_remove("GEMINI_UNBOX_INSIDE_RUNNER")
+            .env_remove("XPC_SERVICE_NAME")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+
+        match cmd.spawn() {
+            Ok(mut child) => {
+                thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn request_daemon_rebootstrap() -> bool {
+        rpc_call(&json!({ "rebootstrap": true }), Duration::from_secs(2))
+            .and_then(|r| r.get("rebootstrapping").and_then(Value::as_bool))
+            == Some(true)
+    }
+
+    fn write_launch_agent_plist(binary_path: &Path) -> Result<PathBuf, String> {
         let plist = plist_path();
         if let Some(parent) = plist.parent() {
             fs::create_dir_all(parent)
@@ -484,43 +494,30 @@ mod imp {
         fs::write(&plist, xml)
             .map_err(|e| format!("failed to write '{}': {}", plist.display(), e))?;
         let _ = fs::set_permissions(&plist, fs::Permissions::from_mode(0o644));
+        Ok(plist)
+    }
 
-        let inside_runner = std::env::var_os("GEMINI_UNBOX_INSIDE_RUNNER")
-            .is_some_and(|v| v == "1")
-            || std::env::var_os("XPC_SERVICE_NAME")
-                .and_then(|v| v.into_string().ok())
-                .is_some_and(|s| s == LAUNCH_AGENT_LABEL);
-        if inside_runner {
+    /// Perform a full `launchctl bootout` + `launchctl bootstrap` cycle so macOS 15+ `launchd`
+    /// refreshes its Managed Lightweight Code Requirement (LWCR) whenever the binary changes
+    /// instead of locking the agent in `EX_CONFIG (78) / needs LWCR update`.
+    fn bootout_and_bootstrap_agent(plist: &Path) -> Result<String, String> {
+        crate::ui::stop_companion_process();
+
+        let sock = socket_path();
+        if sock.exists() && ping_daemon().is_some() {
             let _ = rpc_call(&json!({ "reload": true }), Duration::from_secs(2));
-            return Ok("Aqua (KeepAlive reload)".to_string());
-        }
-
-        if ping_daemon_with_pid().is_some()
-            && let Some(session) = reload_running_daemon()
-        {
-            return Ok(session);
+            for _ in 0..25 {
+                if !sock.exists() || ping_daemon().is_none() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(80));
+            }
         }
 
         let uid = current_uid();
         let domain = format!("gui/{}", uid);
         let service = format!("{}/{}", domain, LAUNCH_AGENT_LABEL);
         let bg_service = format!("user/{}/{}", uid, LAUNCH_AGENT_LABEL);
-
-        if Command::new("/bin/launchctl")
-            .args(["kickstart", "-k", &service])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-        {
-            for _ in 0..60 {
-                if let Some((session, _)) = ping_daemon() {
-                    return Ok(session);
-                }
-                thread::sleep(Duration::from_millis(50));
-            }
-        }
 
         for svc in [&service, &bg_service] {
             let _ = Command::new("/bin/launchctl")
@@ -541,13 +538,13 @@ mod imp {
 
         let mut last_boot_err = String::new();
         let mut boot_ok = false;
-        for attempt in 0..6 {
+        for attempt in 0..8 {
             if attempt > 0 {
                 thread::sleep(Duration::from_millis(250));
             }
             let boot = Command::new("/bin/launchctl")
                 .args(["bootstrap", &domain])
-                .arg(&plist)
+                .arg(plist)
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -558,7 +555,17 @@ mod imp {
                 break;
             }
             last_boot_err = String::from_utf8_lossy(&boot.stderr).trim().to_string();
-            if !last_boot_err.contains("Input/output error") {
+            let err_lower = last_boot_err.to_ascii_lowercase();
+            if err_lower.contains("already bootstrapped") || err_lower.contains("already loaded") {
+                let _ = Command::new("/bin/launchctl")
+                    .args(["bootout", &service])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                continue;
+            }
+            if !last_boot_err.contains("Input/output error") && !err_lower.contains("in progress") {
                 break;
             }
         }
@@ -578,14 +585,94 @@ mod imp {
             .stderr(Stdio::null())
             .status();
 
-        for _ in 0..40 {
+        for _ in 0..50 {
             if let Some((session, _)) = ping_daemon() {
                 return Ok(session);
             }
             thread::sleep(Duration::from_millis(50));
         }
 
-        Err("LaunchAgent bootstrapped, but runner.sock did not respond within 2s".to_string())
+        Err("LaunchAgent bootstrapped, but runner.sock did not respond within 2.5s".to_string())
+    }
+
+    pub fn run_detached_rebootstrap() -> Result<(), String> {
+        let lock_path = config_dir().join("rebootstrap.lock");
+        let Some(_lock) = crate::fs_store::ProcessFileLock::try_acquire(&lock_path) else {
+            return Ok(());
+        };
+        unsafe {
+            let _ = libc::setsid();
+        }
+        // Give any in-flight runner.sock RPC response time to flush cleanly before bootout.
+        thread::sleep(Duration::from_millis(350));
+
+        let plist = {
+            let p = plist_path();
+            if p.is_file() {
+                p
+            } else {
+                write_launch_agent_plist(&installed_or_current_binary_path())?
+            }
+        };
+        let _ = bootout_and_bootstrap_agent(&plist)?;
+        super::ensure_companion_running();
+        Ok(())
+    }
+
+    pub fn reload_running_daemon() -> Option<String> {
+        let old_pid = ping_daemon_with_pid().and_then(|(_, _, p)| p);
+        if request_daemon_rebootstrap() {
+            for _ in 0..60 {
+                thread::sleep(Duration::from_millis(60));
+                if let Some((session, _, new_pid)) = ping_daemon_with_pid()
+                    && new_pid.is_some()
+                    && new_pid != old_pid
+                {
+                    return Some(session);
+                }
+            }
+            return None;
+        }
+
+        // Never kill or send KeepAlive-only reload from inside a Seatbelt sandbox when talking to
+        // an older pre-v0.1.7 daemon, because Seatbelt cannot run `launchctl bootstrap` to refresh LWCR.
+        if crate::exec::is_macos_sandboxed() {
+            return None;
+        }
+
+        let plist = {
+            let p = plist_path();
+            if p.is_file() {
+                p
+            } else {
+                write_launch_agent_plist(&installed_or_current_binary_path()).ok()?
+            }
+        };
+        bootout_and_bootstrap_agent(&plist).ok()
+    }
+
+    pub fn install_launch_agent(binary_path: &Path) -> Result<String, String> {
+        let plist = write_launch_agent_plist(binary_path)?;
+
+        let inside_runner = std::env::var_os("GEMINI_UNBOX_INSIDE_RUNNER")
+            .is_some_and(|v| v == "1")
+            || std::env::var_os("XPC_SERVICE_NAME")
+                .and_then(|v| v.into_string().ok())
+                .is_some_and(|s| s == LAUNCH_AGENT_LABEL);
+        if inside_runner {
+            if spawn_rebootstrap_helper(binary_path) {
+                return Ok("Aqua (scheduled LWCR LaunchAgent re-bootstrap)".to_string());
+            }
+            return Err("failed to spawn detached LaunchAgent re-bootstrap helper".to_string());
+        }
+
+        if crate::exec::is_macos_sandboxed()
+            && let Some(session) = reload_running_daemon()
+        {
+            return Ok(session);
+        }
+
+        bootout_and_bootstrap_agent(&plist)
     }
 
     pub fn uninstall_launch_agent() -> Result<(), String> {
@@ -636,18 +723,8 @@ mod imp {
                 thread::sleep(Duration::from_millis(50));
             }
         }
-        let _ = Command::new("/bin/launchctl")
-            .args(["bootstrap", &domain])
-            .arg(&plist)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        for _ in 0..20 {
-            if ping_daemon().is_some() {
-                return;
-            }
-            thread::sleep(Duration::from_millis(50));
+        if !crate::exec::is_macos_sandboxed() {
+            let _ = bootout_and_bootstrap_agent(&plist);
         }
     }
 
@@ -671,6 +748,8 @@ mod imp {
                </dict>\n  \
                <key>LimitLoadToSessionType</key>\n  \
                <string>Aqua</string>\n  \
+               <key>AbandonProcessGroup</key>\n  \
+               <true/>\n  \
                <key>RunAtLoad</key>\n  \
                <true/>\n  \
                <key>KeepAlive</key>\n  \
@@ -707,7 +786,7 @@ mod imp {
 #[cfg(target_os = "macos")]
 pub use imp::{
     LAUNCH_AGENT_LABEL, ensure_daemon_loaded_best_effort, install_launch_agent, ping_daemon,
-    reload_running_daemon, run_daemon_loop, uninstall_launch_agent,
+    reload_running_daemon, run_daemon_loop, run_detached_rebootstrap, uninstall_launch_agent,
 };
 
 #[cfg(all(test, target_os = "macos"))]
@@ -721,6 +800,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let tmp = dir.path().join("io.gemini-unbox.runner.plist");
         let xml = render_plist_xml("/Users/test/.local/bin/gemini-unbox");
+        assert!(xml.contains("<key>AbandonProcessGroup</key>"));
         fs::write(&tmp, xml).unwrap();
         let status = Command::new("/usr/bin/plutil")
             .args(["-lint", &tmp.display().to_string()])
