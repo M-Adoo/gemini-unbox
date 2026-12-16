@@ -361,11 +361,35 @@ fn dict_number_f64(dict: &AnyObject, key: &NSString) -> Option<f64> {
     }
 }
 
-fn scan_onscreen_windows() -> (Option<HostWindowInfo>, Vec<LogicalRect>) {
+struct OnscreenScan {
+    gemini: Option<HostWindowInfo>,
+    above_rects: Vec<LogicalRect>,
+    own_window_onscreen: bool,
+}
+
+#[inline]
+fn should_clear_stuck_drag(dragging_active: bool, pressed_mouse_buttons: usize) -> bool {
+    dragging_active && (pressed_mouse_buttons & 1) == 0
+}
+
+#[inline]
+fn should_restore_companion_panel(
+    hidden_by_tracker: bool,
+    appkit_visible: bool,
+    own_window_onscreen: bool,
+) -> bool {
+    hidden_by_tracker || !appkit_visible || !own_window_onscreen
+}
+
+fn scan_onscreen_windows() -> OnscreenScan {
     let primary_h = primary_screen_height();
 
     let Some(info_arr) = (unsafe { Retained::from_raw(CGWindowListCopyWindowInfo(17, 0)) }) else {
-        return (None, Vec::new());
+        return OnscreenScan {
+            gemini: None,
+            above_rects: Vec::new(),
+            own_window_onscreen: false,
+        };
     };
 
     let my_pid = std::process::id() as isize;
@@ -383,10 +407,14 @@ fn scan_onscreen_windows() -> (Option<HostWindowInfo>, Vec<LogicalRect>) {
     let count: usize = unsafe { msg_send![&info_arr, count] };
     let mut above_rects = Vec::new();
     let mut candidates: Vec<(HostWindowInfo, usize)> = Vec::new();
+    let mut own_window_onscreen = false;
 
     for i in 0..count {
         let dict: Retained<AnyObject> = unsafe { msg_send![&info_arr, objectAtIndex: i] };
         if dict_number_isize(&dict, key_pid) == Some(my_pid) {
+            if dict_number_f64(&dict, key_alpha).unwrap_or(1.0) >= 0.05 {
+                own_window_onscreen = true;
+            }
             continue;
         }
         if dict_number_isize(&dict, key_layer) != Some(0) {
@@ -441,10 +469,18 @@ fn scan_onscreen_windows() -> (Option<HostWindowInfo>, Vec<LogicalRect>) {
         .or_else(|| candidates.first())
     {
         above_rects.truncate(above_len);
-        return (Some(best_gem), above_rects);
+        return OnscreenScan {
+            gemini: Some(best_gem),
+            above_rects,
+            own_window_onscreen,
+        };
     }
 
-    (None, Vec::new())
+    OnscreenScan {
+        gemini: None,
+        above_rects: Vec::new(),
+        own_window_onscreen,
+    }
 }
 
 fn single_line_label(
@@ -2505,8 +2541,15 @@ unsafe extern "C-unwind" fn on_companion_tick(
             return;
         }
 
-        if let Ok(mut g) = lock.lock()
-            && !g.dragging_active
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if g.dragging_active {
+            let pressed: usize = unsafe { msg_send![class!(NSEvent), pressedMouseButtons] };
+            if should_clear_stuck_drag(g.dragging_active, pressed) {
+                g.dragging_active = false;
+                g.did_drag = false;
+            }
+        }
+        if !g.dragging_active
             && let Some(panel_obj) = g.panel.clone()
         {
             let panel = panel_obj.as_ref();
@@ -2533,9 +2576,9 @@ unsafe extern "C-unwind" fn on_companion_tick(
                 && g.pending_promote.is_none()
                 && g.pending_root_approve_ticks == 0;
 
-            let (cur_gem, above) = scan_onscreen_windows();
+            let scan = scan_onscreen_windows();
 
-            match cur_gem {
+            match scan.gemini {
                 Some(gem) => {
                     g.last_gem = Some(gem);
                     if need_rebuild {
@@ -2561,14 +2604,18 @@ unsafe extern "C-unwind" fn on_companion_tick(
                     }
 
                     let is_vis: Bool = unsafe { msg_send![panel, isVisible] };
-                    if is_occluded_by_front_windows(expected, gem.rect, &above) {
-                        if !g.hidden_by_tracker || is_vis.as_bool() {
+                    if is_occluded_by_front_windows(expected, gem.rect, &scan.above_rects) {
+                        if !g.hidden_by_tracker || is_vis.as_bool() || scan.own_window_onscreen {
                             unsafe {
                                 let _: () = msg_send![panel, orderOut: None::<&AnyObject>];
                             }
                             g.hidden_by_tracker = true;
                         }
-                    } else if g.hidden_by_tracker || !is_vis.as_bool() {
+                    } else if should_restore_companion_panel(
+                        g.hidden_by_tracker,
+                        is_vis.as_bool(),
+                        scan.own_window_onscreen,
+                    ) {
                         unsafe {
                             let _: () = msg_send![panel, setLevel: 3isize];
                             let _: () = msg_send![panel, orderFrontRegardless];
@@ -2580,7 +2627,7 @@ unsafe extern "C-unwind" fn on_companion_tick(
                     if need_rebuild {
                         rebuild_panel_ui(panel, &mut g, TransitionKind::None);
                     }
-                    if !g.hidden_by_tracker {
+                    if !g.hidden_by_tracker || scan.own_window_onscreen {
                         unsafe {
                             let _: () = msg_send![panel, orderOut: None::<&AnyObject>];
                         }
@@ -2803,7 +2850,8 @@ pub fn run_macos_companion(policy: PolicyConfig) -> Result<(), String> {
             tok.map(|t| MainObj::new(&t))
         };
 
-        let (initial_gem, initial_above) = scan_onscreen_windows();
+        let initial_scan = scan_onscreen_windows();
+        let initial_gem = initial_scan.gemini;
         let init_vm = ctrl.view_model_for_lang(lang);
         let initial_lrect = anchored_rect_for_vm(
             &init_vm,
@@ -2813,7 +2861,9 @@ pub fn run_macos_companion(policy: PolicyConfig) -> Result<(), String> {
             initial_gem,
         );
         let initially_visible = match initial_gem {
-            Some(gem) => !is_occluded_by_front_windows(initial_lrect, gem.rect, &initial_above),
+            Some(gem) => {
+                !is_occluded_by_front_windows(initial_lrect, gem.rect, &initial_scan.above_rects)
+            }
             None => false,
         };
 
@@ -2971,8 +3021,8 @@ pub fn diagnose_macos_companion(policy: &PolicyConfig) -> Vec<String> {
         let saved = load_saved_ui_state();
         let ctrl = CompanionController::new(policy.clone());
         let vm = ctrl.view_model();
-        let (gem, above) = scan_onscreen_windows();
-        match gem {
+        let scan = scan_onscreen_windows();
+        match scan.gemini {
             Some(g) => {
                 let expected = anchored_rect_for_vm(
                     &vm,
@@ -2981,7 +3031,7 @@ pub fn diagnose_macos_companion(policy: &PolicyConfig) -> Vec<String> {
                     saved.bottom_offset as f64,
                     Some(g),
                 );
-                let occluded = is_occluded_by_front_windows(expected, g.rect, &above);
+                let occluded = is_occluded_by_front_windows(expected, g.rect, &scan.above_rects);
                 lines.push(format!(
                     "Gemini window : matched win#{} rect=({:.0}, {:.0}, {:.0}x{:.0})",
                     g.window_number, g.rect.x, g.rect.y, g.rect.w, g.rect.h
@@ -3012,6 +3062,19 @@ mod tests {
     use super::*;
     use crate::history::note_untrusted_workspace;
     use crate::paths::canonicalize_clean;
+
+    #[test]
+    fn companion_self_heal_helpers_recover_from_stuck_drag_and_windowserver_desync() {
+        assert!(should_clear_stuck_drag(true, 0));
+        assert!(should_clear_stuck_drag(true, 1 << 1)); // right button only
+        assert!(!should_clear_stuck_drag(true, 1)); // primary button still held
+        assert!(!should_clear_stuck_drag(false, 0));
+
+        assert!(!should_restore_companion_panel(false, true, true));
+        assert!(should_restore_companion_panel(true, true, true));
+        assert!(should_restore_companion_panel(false, false, true));
+        assert!(should_restore_companion_panel(false, true, false)); // WindowServer dropped panel
+    }
 
     #[test]
     fn bilingual_labels_fit_macos_prism_island_widths_without_clipping() {

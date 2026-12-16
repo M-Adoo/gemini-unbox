@@ -190,7 +190,7 @@ dependencies = [
 
 [[package]]
 name = "gemini-unbox"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "dirs",
  "fd-lock",
