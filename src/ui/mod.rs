@@ -87,6 +87,14 @@ pub fn reset_saved_position_state() -> Result<bool, String> {
     Ok(existed)
 }
 
+#[cfg(target_os = "macos")]
+fn is_companion_pid_alive_at(pid_path: &Path) -> bool {
+    fs::read_to_string(pid_path)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<i32>().ok())
+        .is_some_and(is_gemini_unbox_process)
+}
+
 /// Spawn detached `--companion` from `exe` if not hidden in `ui.json`.
 pub fn spawn_companion_from_path(exe: &Path) {
     #[cfg(target_os = "macos")]
@@ -96,7 +104,14 @@ pub fn spawn_companion_from_path(exe: &Path) {
     if load_saved_ui_state().hidden {
         return;
     }
-    let _ = fs::remove_file(companion_stop_path());
+    let had_stop_marker = companion_stop_path().exists();
+    if had_stop_marker {
+        let _ = fs::remove_file(companion_stop_path());
+    }
+    #[cfg(target_os = "macos")]
+    if !had_stop_marker && is_companion_pid_alive_at(&companion_pid_path()) {
+        return;
+    }
     let _ = spawn_detached(exe, &["--companion"]);
 }
 
@@ -356,5 +371,22 @@ mod tests {
         let (tf_en, bf_en) = format_update_failed_toast(UiLang::En, "checksum mismatch");
         assert_eq!(tf_en, "gemini-unbox Update Failed");
         assert!(bf_en.contains("checksum mismatch"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn companion_pid_liveness_probe_detects_running_process_and_ignores_stale_pids() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("companion.pid");
+        assert!(!is_companion_pid_alive_at(&pid_file));
+
+        fs::write(&pid_file, "not-a-pid\n").unwrap();
+        assert!(!is_companion_pid_alive_at(&pid_file));
+
+        fs::write(&pid_file, "-1\n").unwrap();
+        assert!(!is_companion_pid_alive_at(&pid_file));
+
+        fs::write(&pid_file, format!("{}\n", std::process::id())).unwrap();
+        assert!(is_companion_pid_alive_at(&pid_file));
     }
 }
