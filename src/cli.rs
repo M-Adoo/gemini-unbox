@@ -93,12 +93,11 @@ enum Subcommand {
 }
 
 pub fn run() {
-    cleanup_default_install_dir();
-
     let raw_args: Vec<String> = env::args().skip(1).collect();
     let (cli_roots, cli_allowlist, subcmd) = match parse_cli(&raw_args) {
         Ok(v) => v,
         Err(msg) => {
+            cleanup_default_install_dir();
             eprintln!("Error: {}\n\nRun 'gemini-unbox --help' for usage.", msg);
             std::process::exit(2);
         }
@@ -106,14 +105,20 @@ pub fn run() {
 
     let policy = PolicyConfig::from_env_and_overrides(&cli_roots, cli_allowlist);
 
-    match subcmd {
-        Subcommand::RunServer { force_stdio } => {
-            if !force_stdio && io::stdin().is_terminal() {
-                print_interactive_welcome(&policy, &cli_roots);
-                return;
-            }
-            mcp::run_stdio_server(policy);
+    if let Subcommand::RunServer { force_stdio } = subcmd {
+        if !force_stdio && io::stdin().is_terminal() {
+            cleanup_default_install_dir();
+            print_interactive_welcome(&policy, &cli_roots);
+            return;
         }
+        mcp::run_stdio_server(policy);
+        return;
+    }
+
+    cleanup_default_install_dir();
+
+    match subcmd {
+        Subcommand::RunServer { .. } => unreachable!(),
         Subcommand::RunnerDaemon => {
             #[cfg(target_os = "macos")]
             if let Err(e) = runner::run_daemon_loop() {

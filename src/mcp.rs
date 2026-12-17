@@ -238,26 +238,45 @@ fn read_bounded_jsonrpc_line<R: BufRead>(
     }
 }
 
+/// Warm up host background services (`runner.sock` LaunchAgent, `◆ Unbox` capsule, and 12h
+/// update check) off the critical stdio thread so MCP `initialize` and `tools/list` handshakes
+/// respond immediately with zero blocking IPC or process-spawn latency.
+fn spawn_stdio_background_warmup() {
+    let _ = thread::Builder::new()
+        .name("gemini-unbox-warmup".to_string())
+        .spawn(|| {
+            cleanup_default_install_dir();
+
+            #[cfg(target_os = "macos")]
+            {
+                match crate::runner::ping_daemon() {
+                    None => crate::runner::ensure_daemon_loaded_best_effort(),
+                    Some((_, daemon_ver)) if daemon_ver != SERVER_VERSION => {
+                        let _ = crate::runner::reload_running_daemon();
+                    }
+                    Some(_) => {}
+                }
+            }
+
+            ensure_companion_running();
+            trigger_background_update_check();
+        });
+}
+
 pub fn run_stdio_server(policy: PolicyConfig) {
-    cleanup_default_install_dir();
-
-    #[cfg(target_os = "macos")]
-    {
-        if crate::runner::ping_daemon().is_none() {
-            crate::runner::ensure_daemon_loaded_best_effort();
-        } else if let Some((_, daemon_ver)) = crate::runner::ping_daemon()
-            && daemon_ver != SERVER_VERSION
-        {
-            let _ = crate::runner::reload_running_daemon();
-        }
-    }
-
-    ensure_companion_running();
-    trigger_background_update_check();
+    spawn_stdio_background_warmup();
 
     let stdin = io::stdin();
-    let mut reader = stdin.lock();
+    let reader = stdin.lock();
     let writer = Arc::new(Mutex::new(io::BufWriter::new(io::stdout())));
+    serve_jsonrpc_stream(&policy, reader, &writer);
+}
+
+fn serve_jsonrpc_stream<R, W>(policy: &PolicyConfig, mut reader: R, writer: &Arc<Mutex<W>>)
+where
+    R: BufRead,
+    W: Write + Send + 'static,
+{
     let tracker = Arc::new(InFlightTracker::new());
 
     while let Ok(Some(line_res)) = read_bounded_jsonrpc_line(&mut reader, MAX_JSONRPC_LINE_BYTES) {
@@ -287,7 +306,7 @@ pub fn run_stdio_server(policy: PolicyConfig) {
         };
 
         if is_fast_inline_request(&req) {
-            if let Some(resp) = handle_request(&policy, &req)
+            if let Some(resp) = handle_request(policy, &req)
                 && let Ok(mut out) = writer.lock()
             {
                 let _ = write_response(&mut *out, &resp);
@@ -296,7 +315,7 @@ pub fn run_stdio_server(policy: PolicyConfig) {
         }
 
         let policy_clone = policy.clone();
-        let writer_clone = Arc::clone(&writer);
+        let writer_clone = Arc::clone(writer);
         let worker_guard = WorkerGuard::enter_bounded(Arc::clone(&tracker));
         thread::spawn(move || {
             let _guard = worker_guard;
@@ -1202,5 +1221,44 @@ mod tests {
             assert!(!cwd_desc.contains(&repo.display().to_string()));
             assert!(cwd_desc.contains("allowlist.json"));
         }
+    }
+
+    #[test]
+    fn stdio_stream_completes_handshake_and_ignores_notifications_without_blocking() {
+        let base_dir = tempfile::tempdir().unwrap();
+        let policy = PolicyConfig {
+            allowed_roots: Vec::new(),
+            allowlist_path: base_dir.path().join("allowlist.json"),
+        };
+
+        let input = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#,
+            "\n",
+        );
+
+        let writer = Arc::new(Mutex::new(Vec::<u8>::new()));
+        serve_jsonrpc_stream(&policy, Cursor::new(input.as_bytes()), &writer);
+
+        let raw_out = String::from_utf8(writer.lock().unwrap().clone()).unwrap();
+        let lines: Vec<Value> = raw_out
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("valid JSON-RPC line"))
+            .collect();
+        assert_eq!(
+            lines.len(),
+            3,
+            "notifications without an id must not emit responses"
+        );
+        assert_eq!(lines[0]["id"], json!(1));
+        assert_eq!(lines[0]["result"]["serverInfo"]["name"], json!(SERVER_NAME));
+        assert_eq!(lines[1]["id"], json!(2));
+        assert_eq!(lines[2]["id"], json!(3));
+        assert_eq!(lines[2]["result"]["tools"].as_array().unwrap().len(), 4);
     }
 }
